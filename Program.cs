@@ -102,6 +102,9 @@ class Program
                 // 注册处理器到网关
                 services.AddHostedService<MessageHandlerRegistration>();
                 
+                // ⭐ 数据库初始化服务
+                services.AddScoped<DbInitializer>();
+
                 // ⭐ 连接健康检查（启动时测试 MySQL 和 Redis）
                 services.AddHostedService<ConnectionHealthCheck>();
             });
@@ -159,6 +162,14 @@ class Program
             });
 
             var host = hostBuilder.Build();
+
+            // ⭐ 启动前自动检查并初始化数据库
+            using (var scope = host.Services.CreateScope())
+            {
+                var initializer = scope.ServiceProvider.GetRequiredService<DbInitializer>();
+                await initializer.InitializeAsync();
+            }
+
             await host.RunAsync();
         }
         catch (Exception ex)

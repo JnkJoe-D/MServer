@@ -79,4 +79,7 @@
     </None>
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Remove="Online\**\*.cs" />
+  </ItemGroup>
 </Project>

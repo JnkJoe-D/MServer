@@ -1,0 +1,336 @@
+syntax = "proto3";
+package game.online.v1;
+option csharp_namespace = "Game.Online.Protocol";
+
+enum MessageId {
+  MESSAGE_ID_UNSPECIFIED = 0;
+  HELLO = 4096;
+  REGISTER = 4097;
+  LOGIN = 4098;
+  GET_ROSTER = 4099;
+  TRAIN_CHARACTER = 4100;
+  GET_WORLD_TICKET = 4101;
+  JOIN_WORLD = 4352;
+  MOVE_INPUT = 4353;
+  WORLD_SNAPSHOT = 4354;
+  WORLD_ACTOR_JOINED = 4355;
+  WORLD_ACTOR_LEFT = 4356;
+  WORLD_ACTION_INPUT = 4357;
+  WORLD_ACTOR_ACTION = 4358;
+  WORLD_MOVE_EDGE = 4359;
+  WORLD_MOVE_DIRECTION = 4360;
+  WORLD_ACTION_STARTED = 4361;
+  WORLD_STRIKE_INPUT = 4362;
+  WORLD_COMBAT_HIT = 4363;
+  WORLD_EVADE_INPUT = 4364;
+  WORLD_PARTY_ACTION_INTENT = 4365;
+  WORLD_PARTY_ACTION_STATE = 4366;
+  WORLD_PARTY_POSE_SAMPLE = 4367;
+  WORLD_PARTY_INPUT = 4368;
+}
+
+enum OnlineCode {
+  OK = 0;
+  BAD_REQUEST = 1;
+  VERSION_MISMATCH = 2;
+  HELLO_REQUIRED = 3;
+  UNAUTHENTICATED = 4;
+  ACCOUNT_UNAVAILABLE = 5;
+  INVALID_CREDENTIALS = 6;
+  SESSION_ALREADY_ACTIVE = 7;
+  CHARACTER_NOT_FOUND = 8;
+  INSUFFICIENT_TRAINING_CREDIT = 9;
+  OPERATION_CONFLICT = 10;
+  STORAGE_UNAVAILABLE = 11;
+  BUSY = 12;
+  INVALID_WORLD_TICKET = 13;
+  WORLD_FULL = 14;
+  WORLD_MODE_MISMATCH = 15;
+  WORLD_ACTION_DATA_MISMATCH = 16;
+  WORLD_CHARACTER_UNSUPPORTED = 17;
+}
+
+// 响应回显封包 Sequence。消息编号与请求一致。
+message OnlineReply {
+  OnlineCode code = 1;
+  uint32 protocol_version = 2;
+  Roster roster = 3;
+  TrainingReceipt training = 4;
+  WorldTicket world_ticket = 5;
+}
+
+message HelloRequest { uint32 protocol_version = 1; }
+message Credentials {
+  string username = 1;
+  string password = 2;
+}
+message GetRosterRequest {}
+message GetWorldTicketRequest {
+  WorldCompatibility compatibility = 1;
+  // 仅限自己已认证的控制会话，重新入场时废止上一次 KCP 准入。
+  bool replace_party_admission = 2;
+}
+message WorldCompatibility {
+  uint32 map_revision = 1;
+  uint32 action_schema_version = 2;
+  string action_sha256 = 3;
+}
+message TrainCharacterRequest {
+  int64 character_id = 1;
+  string operation_id = 2; // UUID，无连字符，重试复用原值。
+}
+message Roster {
+  int64 player_id = 1;
+  string realm_id = 2;
+  int64 active_character_id = 3;
+  int32 training_credits = 4;
+  repeated OwnedCharacter characters = 5;
+}
+message OwnedCharacter {
+  int64 character_id = 1;
+  int32 definition_id = 2;
+  int32 experience = 3;
+  int32 level = 4;
+}
+message TrainingReceipt {
+  string operation_id = 1;
+  OwnedCharacter character = 2;
+  int32 training_credits = 3;
+}
+
+message WorldTicket {
+  string ticket = 1;
+  string host = 2;
+  uint32 port = 3;
+  string realm_id = 4;
+  string map_id = 5;
+  uint32 map_revision = 6;
+  uint32 valid_for_seconds = 7;
+  uint32 tick_rate = 8;
+  float move_speed = 9;
+  float arena_half_size = 10;
+  uint32 mtu = 11;
+  WorldCompatibility compatibility = 12;
+}
+message WorldJoinRequest {
+  string ticket = 1;
+  WorldCompatibility compatibility = 2;
+}
+message WorldJoinReply {
+  OnlineCode code = 1;
+  int64 entity_id = 2;
+  uint64 tick = 3;
+  repeated WorldActorInfo actors = 4;
+  WorldCombatTarget combat_target = 5;
+  repeated int32 party_roles = 6;
+}
+message WorldActorInfo {
+  int64 player_id = 1;
+  int32 character_definition_id = 2;
+  WorldPose pose = 3;
+  WorldActionInstance current_action = 4;
+  WorldPartyActionState party_action = 5;
+  repeated WorldPartyActionState party_members = 6;
+}
+message WorldActorLeft { int64 entity_id = 1; }
+message WorldMoveInput {
+  uint32 input_sequence = 1;
+  float move_x = 2;
+  float move_z = 3;
+}
+// 按下与释放走可靠有序通道。每个边沿推进一代，方向样本仅更新活动代次。
+message WorldMoveEdge {
+  uint32 generation = 1;
+  bool pressed = 2;
+  float move_x = 3;
+  float move_z = 4;
+  // 设备语义向量用于反向条件，世界方向用于转向和位移。
+  optional float raw_x = 5;
+  optional float raw_z = 6;
+  // 角色试点的同一按压代次内，1 为实际 Performed，2 为实际 Held。
+  optional uint32 semantic_phase = 7;
+}
+message WorldMoveDirection {
+  uint32 generation = 1;
+  uint32 sample_sequence = 2;
+  float move_x = 3;
+  float move_z = 4;
+  optional float raw_x = 5;
+  optional float raw_z = 6;
+}
+message WorldActionInstance {
+  uint64 instance = 1;
+  int32 action_id = 2;
+  uint64 started_tick = 3;
+  int32 start_offset_us = 4;
+  int32 entry_us = 5;
+  int32 phase_us = 6;
+  uint64 observed_tick = 7;
+  int32 observed_offset_us = 8;
+}
+message WorldActionStarted {
+  int64 entity_id = 1;
+  WorldActionInstance action = 2;
+}
+// 客户端只提交按键意图。目标、动作、位姿与伤害均由世界计算。
+message WorldStrikeInput {
+  uint32 input_sequence = 1;
+  uint64 source_action_instance = 2;
+}
+message WorldEvadeInput {
+  uint32 input_sequence = 1;
+  bool pressed = 2;
+  bool starts_action = 3;
+}
+message WorldCombatTarget {
+  int64 entity_id = 1;
+  float x = 2;
+  float y = 3;
+  float z = 4;
+  float radius = 5;
+  float half_height = 6;
+  float hp = 7;
+  float max_hp = 8;
+  uint64 revision = 9;
+}
+message WorldCombatHit {
+  int64 attacker_entity_id = 1;
+  uint64 action_instance = 2;
+  int32 action_id = 3;
+  string clip_id = 4;
+  int64 target_entity_id = 5;
+  int32 hit_effect_id = 6;
+  float damage = 7;
+  float remaining_hp = 8;
+  uint64 target_revision = 9;
+  uint64 tick = 10;
+  uint32 offset_us = 11;
+}
+// 旧模式的可靠呈现事件。发起者身份由服务端从已入场的连接推导。
+message WorldActionInput { int32 action_id = 1; }
+message WorldActorAction {
+  int64 entity_id = 1;
+  int32 action_id = 2;
+}
+// Tick 末状态。预测从同一份位姿与输入确认恢复。
+message WorldMoveCheckpoint {
+  WorldActionInstance action = 1;
+  int64 elapsed_us = 2;
+  int32 from_action_id = 3;
+  double source_phase_us = 4;
+  uint32 generation = 5;
+  uint32 sample_sequence = 6;
+  bool pressed = 7;
+  double move_x = 8;
+  double move_z = 9;
+  uint32 last_strike_sequence = 10;
+  float smoothed_magnitude = 11;
+  float smooth_velocity = 12;
+  uint32 last_evade_sequence = 13;
+  bool evade_pressed = 14;
+  float raw_x = 15;
+  float raw_z = 16;
+  float residual_x = 17;
+  float residual_z = 18;
+  float residual_velocity_x = 19;
+  float residual_velocity_z = 20;
+}
+message WorldPose {
+  int64 entity_id = 1;
+  float x = 2;
+  float z = 3;
+  float yaw_degrees = 4;
+  uint32 last_processed_input = 5;
+  WorldMoveCheckpoint movement = 6;
+  uint64 party_instance = 7;
+  int32 party_role = 8;
+  optional int32 party_phase_us = 9;
+  uint32 placement_generation = 10;
+  int32 party_skipped_us = 11;
+}
+
+message WorldPartyActionIntent {
+  uint32 sequence = 1;
+  uint64 source_instance = 2;
+  int32 source_phase_us = 3;
+  int32 role = 4;
+  string target_guid = 5;
+  string trigger = 6;
+  uint32 phase = 7;
+  string route_key = 8;
+  uint32 input_sequence = 9;
+  // 裁决前最后一份来源位姿。与动作请求同包，走相同的位姿校验。
+  WorldPartyPoseSample source_pose = 10;
+  int64 decision_time_us = 11;
+  optional int32 window_timing = 12;
+  string window_tag = 13;
+}
+message WorldPartyActionState {
+  int64 entity_id = 1;
+  int32 role = 2;
+  string action_guid = 3;
+  uint64 instance = 4;
+  uint64 tick = 5;
+  int32 entry_us = 6;
+  uint32 sequence = 7;
+  bool rejected = 8;
+  int32 active_role = 9;
+  bool visible = 10;
+  WorldPose pose = 11;
+  map<int32, double> resources = 12;
+  // 仅服务器向持有者发送一次，角色通过自己的 DirectAsset 受击路由请求。
+  string requested_reaction_guid = 13;
+  WorldPartyThreat threat = 14;
+  string granted_event_guid = 15;
+  WorldPartyPlacement placement = 16;
+  int32 skipped_us = 17;
+}
+// 可靠放置用于入场和确有空间跳变的切人。同一角色按代次去重。
+message WorldPartyPlacement {
+  uint32 generation = 1;
+  float x = 2;
+  float z = 3;
+  float yaw = 4;
+}
+// 权威地图登记的预警片段。源位置和预期命中 Tick 供本机原有切人管线使用。
+message WorldPartyThreat {
+  int64 source_entity_id = 1;
+  uint64 source_instance = 2;
+  string clip_id = 3;
+  string clip_data_json = 4;
+  float x = 5;
+  float z = 6;
+  float yaw = 7;
+  uint64 impact_tick = 8;
+  uint64 expires_tick = 9;
+  bool closed = 10;
+  int32 signal = 11;
+}
+message WorldPartyPoseSample {
+  uint32 sequence = 1;
+  uint64 instance = 2;
+  float x = 3;
+  float z = 4;
+  float yaw = 5;
+  reserved 6;
+  int32 role = 7;
+  uint32 placement_generation = 8;
+}
+message WorldPartyInput {
+  uint32 sequence = 1;
+  int32 role = 2;
+  uint64 instance = 3;
+  string definition_guid = 4;
+  uint32 phase = 5;
+  bool pressed = 6;
+  float raw_x = 7;
+  float raw_y = 8;
+  optional int32 sampled_phase_us = 9;
+  WorldPartyPoseSample sampled_pose = 10;
+  int64 sampled_time_us = 11;
+}
+
+message WorldSnapshot {
+  uint64 tick = 1;
+  repeated WorldPose actors = 2;
+}
