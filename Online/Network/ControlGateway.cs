@@ -105,12 +105,14 @@ internal sealed class ControlGateway(
                     return Reply(OnlineCode.CharacterNotFound);
                 if (!world.SupportsCharacter(active.DefinitionId))
                     return Reply(OnlineCode.WorldCharacterUnsupported);
-                if (!sessions.TryIssueTicket(connectionId, session, active.DefinitionId, out var ticket,
-                    world.PartyActions == null ? null : roster.Characters.Select(role => role.DefinitionId)
-                        .Where(world.SupportsCharacter),
-                    replaceWorld: world.PartyActions != null && ticketRequest.ReplacePartyAdmission))
+                var partyLevels = world.PartyActions == null ? null : roster.Characters
+                    .Where(role => world.SupportsCharacter(role.DefinitionId))
+                    .ToDictionary(role => role.DefinitionId, role => role.Level);
+                if (!sessions.TryIssueTicket(connectionId, session, active.DefinitionId, out var ticket, partyLevels,
+                    replaceWorld: partyLevels != null && ticketRequest.ReplacePartyAdmission))
                     return Reply(OnlineCode.SessionAlreadyActive);
                 var entryReply = Reply(OnlineCode.Ok);
+                if (partyLevels != null) entryReply.Roster = roster;
                 entryReply.WorldTicket = new WorldTicket
                 {
                     Ticket = ticket,

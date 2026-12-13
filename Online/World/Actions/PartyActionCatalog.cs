@@ -102,6 +102,11 @@ internal sealed class PartyActionCatalog
         Skills = Data.GetProperty("skills").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetInt32());
         Buffs = Data.Items("buffs").ToDictionary(b => b.Number("id"));
         HitEffects = Data.Items("hitEffects").ToDictionary(s => s.Number("id"));
+        foreach (var group in HitEffects.Values)
+        foreach (var entry in group.Items("effects"))
+            if (entry.Number("TriggerPolicy") is (PartyHitTimeline.OncePerAction or PartyHitTimeline.OncePerStrike) &&
+                (entry.Number("EffectType") != 2 || entry.Number("EffectTarget") != 2))
+                throw new InvalidDataException($"命中效果 {group.Number("id")} 的施放或逐击收益只能用于攻击者属性。");
         foreach (var symbol in Data.GetProperty("symbols").EnumerateArray())
             _symbols.Add(symbol.GetProperty("guid").GetString()!, symbol);
         foreach (var enemy in Enemy.Items("actions")) _assets.Add(enemy.Text("guid"), new ActionAsset(enemy));
@@ -129,7 +134,7 @@ internal sealed class PartyActionCatalog
     internal JsonElement Symbol(string guid) => _symbols.GetValueOrDefault(guid);
     internal int DurationUs(int role, string guid) => _assets[guid].Duration;
     internal bool Loop(int role, string guid) => _assets[guid].Loop;
-    internal PartyActionAuthority CreateParty(int initialRole, IReadOnlyList<int> owned) => new(this, initialRole, owned);
+    internal PartyActionAuthority CreateParty(int initialRole, IReadOnlyDictionary<int, int> levels) => new(this, initialRole, levels);
 }
 
 internal static class PartyGraphFields

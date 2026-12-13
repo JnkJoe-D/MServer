@@ -20,17 +20,11 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
     private void PrepareEnemy()
     {
         if (_enemy != null || partyCatalog == null || partyCatalog.Enemy.ValueKind != System.Text.Json.JsonValueKind.Object) return;
-        _enemy = new WorldEnemy(partyCatalog, () => ++_nextEntityId, FindPartyPose);
+        _enemy = new WorldEnemy(partyCatalog, () => ++_nextEntityId);
         _enemy.Spawned += info => EnemyJoined?.Invoke(info);
         _enemy.Removed += id => EnemyLeft?.Invoke(id);
         _enemy.Changed += state => EnemyAction?.Invoke(state);
         _enemy.Hit += hit => PartyHit?.Invoke(hit);
-    }
-
-    private WorldPose? FindPartyPose(long entity, int role)
-    {
-        var party = _actors.Values.FirstOrDefault(a => a.EntityId == entity)?.Party;
-        return role == 0 ? party?.Active.Pose : party?.VisiblePoses.FirstOrDefault(p => p.PartyRole == role);
     }
 
     internal IEnumerable<WorldActorInfo> DescribeEnemies()
@@ -81,7 +75,8 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
         {
             X = spawnX,
             Party = partyCatalog == null ? null : new WorldPartyActor(id, admission.CharacterDefinitionId,
-                admission.PartyRoles ?? [admission.CharacterDefinitionId], partyCatalog, Tick, spawnX, PartyTarget, playerMaxSpeed),
+                admission.PartyLevels ?? throw new InvalidOperationException("队伍入场缺少角色等级。"),
+                partyCatalog, Tick, spawnX, PartyTarget, playerMaxSpeed),
             Action = role == null ? null : new WorldActionActor(role, new WorldActionPose(spawnX, 0, 0), Tick, _combat)
         };
         if (_combat != null && actor.Action is { } action)
@@ -166,13 +161,15 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
     public void Step(long nowMs)
     {
         Tick++;
+        // 敌人预警、受击快照和后续动作使用同一资源时点。
+        foreach (var actor in _actors.Values) actor.Party?.AdvanceResources(Tick);
         if (_enemy != null && _actors.Count > 0)
             _enemy.Step(Tick, nowMs, _actors.Values.Select(a => a.Party!).ToArray());
         foreach (var actor in _actors.Values)
         {
             if (actor.Party != null)
             {
-                actor.Party.Step(Tick);
+                actor.Party.Step(Tick, nowMs);
                 continue;
             }
             if (actor.Action is { } action)

@@ -14,28 +14,70 @@ internal sealed class PartyActionAuthority
     private readonly Dictionary<int,PartyActionInputFacts> _members = [];
     private readonly Dictionary<(int Role,string Trigger),long> _grants = [];
     private readonly Dictionary<(int Role, string Target), ulong> _reactionInstances = [];
-    private readonly Dictionary<int,(ulong Instance,long Expires)> _returnToRoot = [];
+
     private readonly Dictionary<(int Role,ulong Instance,string Key,int Index),int> _uses = [];
     private readonly PartySkillResources _resources;
+    private readonly Dictionary<(int Role, int Attribute), ulong> _lastActionReward = [];
+    private sealed class StrikeRewards
+    {
+        internal ulong Instance;
+        internal readonly HashSet<(int Attribute, string Clip, int Round, int Hit)> Granted = [];
+    }
+    private readonly Dictionary<int, StrikeRewards> _strikeRewards = [];
     private readonly HashSet<int> _skip = [];
+    // 与按键历史分开保存，切换角色不会清空连闪次数。
+    private sealed class EvadeWindow
+    {
+        internal readonly int Limit;
+        internal readonly long DurationMs;
+        internal int Count;
+        internal long ResetWorldMs;
+
+        internal EvadeWindow(JsonElement config)
+        {
+            Limit = config.Number("LimitedTimes");
+            DurationMs = (long)Math.Round(config.Real("CoolDown") * 1000);
+        }
+
+        internal bool Available(long now) => Limit <= 0 || now >= ResetWorldMs || Count < Limit;
+
+        internal void Record(long now)
+        {
+            if (Limit <= 0 || DurationMs <= 0) return;
+            Count = now >= ResetWorldMs ? 1 : Count + 1;
+            ResetWorldMs = now + DurationMs;
+        }
+    }
+
+    private readonly Dictionary<int, EvadeWindow> _evades = [];
+    internal void WriteEvadeState(int role, WorldPartyActionState state)
+    {
+        var window = _evades[role];
+        state.EvadeCount = window.Count;
+        state.EvadeResetWorldMs = window.ResetWorldMs;
+    }
+
     private long _lastSwitch = -1000;
     public int ActiveRole { get; private set; }
-    internal Func<int,int,PartySwitchDefense?>? SelectDefense;
+    internal IReadOnlyList<int> Roles => _slots;
+    internal Func<int, int, WorldPartyThreatKey, ulong, PartySwitchDefense?>? SelectDefense;
     internal PartySwitchDefense? LastSwitchDefense { get; private set; }
     internal bool CanUseSkill(int role, string asset) =>
         _catalog.HasAction(asset) && _resources.CanCommit(role, _catalog.Action(asset).Data.Number("id"));
 
-    internal PartyActionAuthority(PartyActionCatalog catalog, int active, IReadOnlyList<int> owned)
+    internal PartyActionAuthority(PartyActionCatalog catalog, int active, IReadOnlyDictionary<int, int> levels)
     {
         _catalog = catalog;
         _slots = catalog.Data.GetProperty("teamSlots").EnumerateArray().Select(x => x.GetInt32())
-            .Where(owned.Contains).Distinct().ToArray();
+            .Where(levels.ContainsKey).Distinct().ToArray();
         if (!_slots.Contains(active)) throw new InvalidDataException("入场角色未在发布队伍中。");
         ActiveRole = active;
-        _resources = new(catalog, _slots);
+        _resources = new(catalog, _slots, levels);
         foreach (var role in _slots)
         {
-            var config = catalog.Definition(role).Data.Field("inputConfig");
+            var definition = catalog.Definition(role).Data;
+            _evades.Add(role, new EvadeWindow(definition.Field("evadeConfig")));
+            var config = definition.Field("inputConfig");
             _members.Add(role, new()
             {
                 ShortMoveTime = (float)config.Real("MoveShortInputThreshold", .2),
@@ -54,16 +96,22 @@ internal sealed class PartyActionAuthority
     }
 
     internal void ObserveInput(int role, string guid, uint phase, bool pressed, float x, float y, ulong instance, long nowMs,
-        uint sequence = 0, int? sampledUs = null, string? sourceGuid = null, long? serverTimeMs = null)
+        uint sequence = 0, int? sampledUs = null, string? sourceGuid = null, long? worldTimeMs = null)
     {
         var symbol = _catalog.Symbol(guid);
         if (role != ActiveRole || phase > BaselinePhase || symbol.Text("type") != "InputDefinition") return;
         var facts = _members[role];
         var edge = facts.Observe(guid, phase, pressed, new Vector2(x,y), instance, nowMs,
             symbol.Text("name") == "Move", symbol.Number("valueKind") == 0, sequence, sampledUs);
-        if (edge == null || sourceGuid == null || sampledUs == null) return;
+        if (edge == null) return;
+        // 冷却中的按下不留作到期后的预输入。仍保留物理按键状态供长按路由使用。
+        if (phase == 0 && symbol.Text("name") == "Evade" && !_evades[role].Available(worldTimeMs ?? nowMs))
+        {
+            facts.Consume(edge);
+            return;
+        }
+        if (sourceGuid == null || sampledUs == null) return;
         var source = _catalog.Action(sourceGuid);
-        _resources.Tick(role, serverTimeMs ?? nowMs);
         if (facts.StartedAt == 0) facts.StartedAt = nowMs - sampledUs.Value / 1000;
         edge.EligibleRoutes = new(StringComparer.Ordinal);
         foreach (var route in EffectiveRoutes(source, facts.Previous))
@@ -88,18 +136,52 @@ internal sealed class PartyActionAuthority
         _reactionInstances[(role,guid)] = instance;
         _grants[(role,"direct:"+guid)] = expiresAt;
     }
-    internal void PermitExitInterruption(int role, ulong instance, long now) => _returnToRoot[role] = (instance, now + 2500);
+
     internal void SetTargetDistance(int role, double? distance, bool fresh)
     {
         _members[role].TargetDistance = distance;
         _members[role].TargetPositionFresh = fresh;
     }
     internal void SetParryWeight(int role, int weight) => _members[role].ParryWeight = weight;
+    internal void AdvanceResources(ulong ticks) => _resources.Advance(ticks);
+    internal bool IsAlive(int role) => _resources.IsAlive(role);
+
     internal void ModifyResource(int role, int attribute, double amount) => _resources.Modify(role, attribute, amount);
+    // 实例号按成员递增。按施放或按攻击段限制自身收益，两种策略都跨目标去重。
+    internal void ApplyHitResource(int role, ulong instance, JsonElement effect, string clip, int round, int hit)
+    {
+        int attribute = effect.Number("AttrId");
+        int policy = effect.Number("TriggerPolicy");
+        if (policy == PartyHitTimeline.OncePerAction)
+        {
+            var key = (role, attribute);
+            if (_lastActionReward.TryGetValue(key, out var last) && last >= instance) return;
+            _lastActionReward[key] = instance;
+        }
+        else if (policy == PartyHitTimeline.OncePerStrike)
+        {
+            // 一次施放可有多个片段，每个检测轮次可有多次打击。练习靶和实战共用同一份记录。
+            if (instance == 0 || string.IsNullOrEmpty(clip)) return;
+            if (!_strikeRewards.TryGetValue(role, out var rewards))
+                _strikeRewards[role] = rewards = new StrikeRewards();
+            if (instance < rewards.Instance) return;
+            if (instance != rewards.Instance)
+            {
+                rewards.Instance = instance;
+                rewards.Granted.Clear();
+            }
+            if (!rewards.Granted.Add((attribute, clip, round, hit))) return;
+        }
+        ModifyResource(role, attribute, effect.Real("Value"));
+    }
+
+    internal double VoltageExcess(int role, int effect) => _resources.VoltageExcess(role, effect);
+    internal PartyRoleStats Stats(int role) => _resources.Stats(role);
     internal IReadOnlyDictionary<int,double> Resources(int role) => _resources.Snapshot(role);
     internal bool ConsumeSkip(int role) => _skip.Remove(role);
 
-    internal bool TryAccept(int role, string sourceGuid, int elapsedUs, WorldPartyActionIntent request, long nowMs, out int entryUs, long? inputClock = null)
+    internal bool TryAccept(int role, string sourceGuid, int elapsedUs, WorldPartyActionIntent request, long nowMs,
+        out int entryUs, long? inputClock = null, Action<string>? trace = null, long? worldTimeMs = null)
     {
         entryUs = 0;
         if (!_members.TryGetValue(role, out var facts) || !_catalog.HasAction(sourceGuid) ||
@@ -107,17 +189,11 @@ internal sealed class PartyActionAuthority
         long decisionTime = inputClock ?? nowMs;
         if (facts.StartedAt == 0) facts.StartedAt = decisionTime - elapsedUs / 1000;
         facts.Tick(decisionTime);
-        _resources.Tick(role, nowMs);
         var source = _catalog.Action(sourceGuid);
         var target = request.TargetGuid;
         int phase = request.SourcePhaseUs;
-        if (request.Trigger == "return-root")
-        {
-            if (target != _catalog.Root(role) || !_returnToRoot.TryGetValue(role, out var grant) ||
-                grant.Instance != request.SourceInstance || nowMs > grant.Expires) return false;
-            _returnToRoot.Remove(role);
-        }
-        else if (request.Trigger == "complete")
+        if (request.Trigger == "return-root") return false;
+        if (request.Trigger == "complete")
         {
             var mode = source.Data.Number("completeMode");
             string expected = mode == 20 ? source.Data.Text("completeGuid") : "";
@@ -130,15 +206,24 @@ internal sealed class PartyActionAuthority
         else
         {
             var inputEvent = request.Trigger.StartsWith("input:", StringComparison.Ordinal);
+            // 按实际输入阶段区分普通闪避、长按巡游和系统切人。冷却不使用客户端报告的相位。
+            bool evade = inputEvent && request.Phase == 0 && target.Length != 0 &&
+                _catalog.Symbol(request.Trigger[6..]).Text("name") == "Evade";
+            long worldNow = worldTimeMs ?? nowMs;
+            if (evade && !_evades[role].Available(worldNow)) return false;
             if (role != ActiveRole && !facts.PendingExit && !HasGrant(role, request, nowMs)) return false;
             int priority = int.MinValue;
             JsonElement winner = default;
             PartyActionInputFacts.Edge? captured = null;
+            string requestedRouteStatus = "not-effective";
             foreach (var route in EffectiveRoutes(source, facts.Previous))
             {
                 var trigger = route.Field("trigger");
+                bool tracedRoute = trace != null && RouteKey(route) == request.RouteKey;
+                if (tracedRoute) requestedRouteStatus = "trigger";
                 if (!TriggerMatches(role, trigger, request, facts, nowMs)) continue;
                 var matching = inputEvent ? facts.Edges(request.Trigger[6..],request.Phase,request.SourceInstance) : [];
+                if (tracedRoute) requestedRouteStatus = "no-matching-input-or-window";
                 bool window = false;
                 PartyActionInputFacts.Edge? edge = null;
                 if (inputEvent)
@@ -146,7 +231,9 @@ internal sealed class PartyActionAuthority
                     foreach (var candidate in matching)
                     {
                         if (request.InputSequence != 0 && candidate.Sequence != request.InputSequence) continue;
+                        if (tracedRoute) requestedRouteStatus = "ineligible-at-input";
                         if (candidate.EligibleRoutes != null && !candidate.EligibleRoutes.Contains(RouteKey(route))) continue;
+                        if (tracedRoute) requestedRouteStatus = "execution-window";
                         if (!MatchesWindow(source, trigger, phase, candidate, decisionTime)) continue;
                         edge = candidate;
                         window = true;
@@ -154,20 +241,36 @@ internal sealed class PartyActionAuthority
                     }
                 }
                 else window = MatchesWindow(source, trigger, phase, null, nowMs);
-                if (!window || !PassesConditions(route, trigger, facts, decisionTime)) continue;
+                if (!window) continue;
+                if (tracedRoute) requestedRouteStatus = "conditions";
+                if (!PassesConditions(route, trigger, facts, decisionTime)) continue;
+                if (tracedRoute) requestedRouteStatus = "targets-unavailable";
                 var targets = Targets(role, request.SourceInstance, route).ToArray();
                 if (targets.Length == 0) continue;
                 var action = targets.FirstOrDefault(p => p.Data.Text("type") == "ActionRouteTarget").Data.Text("Action");
                 if (request.Trigger == "direct" && action != target) continue;
+                if (tracedRoute) requestedRouteStatus = "commit";
                 if (!CanCommit(role, route, action)) continue;
+                if (tracedRoute) requestedRouteStatus = "eligible";
                 int p = route.Number("priority");
                 if (winner.ValueKind != JsonValueKind.Undefined && p <= priority) continue;
                 winner = route; captured = edge; priority = p;
             }
-            if (winner.ValueKind != JsonValueKind.Object || RouteKey(winner) != request.RouteKey) return false;
+            if (winner.ValueKind != JsonValueKind.Object || RouteKey(winner) != request.RouteKey)
+            {
+                trace?.Invoke($"route-lost requestedStatus={requestedRouteStatus} winner={(winner.ValueKind == JsonValueKind.Object ? RouteKey(winner) : "-")} serverPhaseUs={elapsedUs} decisionMs={decisionTime}");
+                return false;
+            }
             var selected = Targets(role, request.SourceInstance, winner).ToArray();
             string selectedAction = selected.FirstOrDefault(p => p.Data.Text("type") == "ActionRouteTarget").Data.Text("Action");
-            if (selectedAction != target) return false;
+            if (selectedAction != target)
+            {
+                trace?.Invoke($"route-target-mismatch expected={selectedAction} requested={target}");
+                return false;
+            }
+            // 队伍切人单独验证已采集的输入边沿，不重算客户端动作窗口的胜出路由。
+            if (selected.Any(item => item.Data.Text("type") == "EventRouteTarget" &&
+                item.Data.Number("RouteExecuteEvent") == 10)) return false;
             facts.Consume(captured);
             if (request.Trigger.StartsWith("event:", StringComparison.Ordinal))
                 facts.ConsumeRelease(_catalog.Symbol(request.Trigger[6..]).Text("name"));
@@ -175,23 +278,73 @@ internal sealed class PartyActionAuthority
                 _grants.Remove((role, GrantKey(request)));
             foreach (var commit in winner.Items("commits"))
                 if (selectedAction.Length != 0) _resources.Commit(role, _catalog.Action(selectedAction).Data.Number("id"));
+            if (evade) _evades[role].Record(worldNow);
             foreach (var item in selected)
             {
                 var key = (role, request.SourceInstance, request.RouteKey, item.Index);
                 _uses[key] = _uses.GetValueOrDefault(key) + 1;
-                if (item.Data.Text("type") == "EventRouteTarget") ExecuteEvent(role, item.Data.Number("RouteExecuteEvent"), request, nowMs);
+                if (item.Data.Text("type") != "EventRouteTarget") continue;
+                int code = item.Data.Number("RouteExecuteEvent");
+
+                if (code == 30) _skip.Add(role);
             }
         }
         if (target.Length != 0)
         {
-            _skip.Remove(role);
             entryUs = Math.Max(0, source.Transitions.GetValueOrDefault(target).Number("entryUs", 0));
-            facts.Previous = sourceGuid;
-            facts.StartedAt = decisionTime;
-            foreach (var key in _uses.Keys.Where(k => k.Role == role).ToArray()) _uses.Remove(key);
-            if (target == _catalog.Root(role) && role != ActiveRole) facts.PendingExit = false;
+            RecordActionStart(role, sourceGuid, target, decisionTime);
         }
         return true;
+    }
+
+    // 由服务器已确认的接刀契约调用，使用正式支援技能的费用表。
+    // 队伍自己触发配置好的切入 / 退场事件，复用普通路由的窗口、条件和费用裁决。
+    internal bool TryStartSwitchAction(int role, string source, ulong instance, int phase, string eventGuid,
+        long nowMs, out string target, out int entryUs)
+    {
+        target = "";
+        entryUs = 0;
+        string trigger = "event:" + eventGuid;
+        if (!_grants.TryGetValue((role, trigger), out long expires) || nowMs > expires) return false;
+        foreach (var route in EffectiveRoutes(_catalog.Action(source), _members[role].Previous)
+            .Where(r => r.Field("trigger").Text("EventType") == eventGuid)
+            .OrderByDescending(r => r.Number("priority")))
+        {
+            string action = Targets(role, instance, route).FirstOrDefault(t => t.Data.Text("type") == "ActionRouteTarget")
+                .Data.Text("Action");
+            if (action.Length == 0 || !TryAccept(role, source, phase, new WorldPartyActionIntent
+                {
+                    Role = role, SourceInstance = instance, SourcePhaseUs = phase,
+                    Trigger = trigger, RouteKey = RouteKey(route), TargetGuid = action
+                }, nowMs, out entryUs)) continue;
+            target = action;
+            return true;
+        }
+        return false;
+    }
+
+    internal void FinishExit(int role, string switchOut)
+    {
+        _members[role].PendingExit = false;
+        _grants.Remove((role, "event:" + switchOut));
+    }
+
+    internal bool TryStartParryAction(int role, string source, string target, long now)
+    {
+        if (!CanUseSkill(role, target)) return false;
+        _resources.Commit(role, _catalog.Action(target).Data.Number("id"));
+        RecordActionStart(role, source, target, now);
+        return true;
+    }
+
+    internal void RecordActionStart(int role, string source, string target, long now)
+    {
+        var facts = _members[role];
+        _skip.Remove(role);
+        facts.Previous = source;
+        facts.StartedAt = now;
+        foreach (var key in _uses.Keys.Where(k => k.Role == role).ToArray()) _uses.Remove(key);
+        if (target == _catalog.Root(role) && role != ActiveRole) facts.PendingExit = false;
     }
 
     private IEnumerable<JsonElement> EffectiveRoutes(PartyActionCatalog.ActionAsset current, string previousGuid)
@@ -308,25 +461,32 @@ internal sealed class PartyActionAuthority
                 w.Field("data").Field("routewindow").Text("Tag") == required.Text("Tag"));
     }
 
-    private void ExecuteEvent(int role, int code, WorldPartyActionIntent request, long now)
+    internal bool TryAcceptPartySwitch(int role, string input, WorldPartyThreatKey? warning, ulong pressedTick, long now,
+        bool quickAid = false)
     {
-        if (code == 30) { _skip.Add(role); return; }
-        if (code != 10 || _slots.Length < 2 || role != ActiveRole || now - _lastSwitch < 200) return;
-        var definition = request.Trigger.StartsWith("input:",StringComparison.Ordinal) ? request.Trigger[6..] : "";
-        int direction = _catalog.Symbol(definition).Text("name") == "SwitchPre" ? -1 : 1;
-        if (NextRole(role,direction) is not int incoming) return;
-        LastSwitchDefense = SelectDefense?.Invoke(role,incoming);
-        _members[role].PendingExit = LastSwitchDefense == null;
-        if (LastSwitchDefense != null) PermitExitInterruption(role,request.SourceInstance,now);
+        int direction = _catalog.Symbol(input).Text("name") == "SwitchPre" ? -1 : 1;
+        if (role != ActiveRole || (!quickAid && now - _lastSwitch < 200) || NextRole(role, direction) is not int incoming)
+            return false;
+        var defense = warning == null ? null : SelectDefense?.Invoke(role, incoming, warning, pressedTick);
+        SwitchMember(role, incoming, defense, now, quickAid);
+        return true;
+    }
+
+    private void SwitchMember(int role, int incoming, PartySwitchDefense? defense, long now, bool quickAid)
+    {
+        LastSwitchDefense = defense;
+        _members[role].PendingExit = defense == null && !quickAid;
         _members[role].ClearInput();
         _members[incoming].PendingExit = false;
         _members[incoming].ClearInput();
         _lastSwitch = now;
         ActiveRole = incoming;
+        if (quickAid) return;
         foreach (var symbol in _catalog.Data.Items("symbols"))
         {
             var name = symbol.Text("name");
-            if (name == (LastSwitchDefense?.Signal ?? "SwitchIn")) GrantEvent(incoming, symbol.Text("guid"), now + 2500);
+            if (name != "ParryAidStart" && name == (LastSwitchDefense?.Signal ?? "SwitchIn"))
+                GrantEvent(incoming, symbol.Text("guid"), now + 2500);
             if (LastSwitchDefense == null && name == "SwitchOut") GrantEvent(role, symbol.Text("guid"), now + 2500);
         }
     }

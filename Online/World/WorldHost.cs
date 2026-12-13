@@ -19,6 +19,7 @@ internal sealed class WorldHost : BackgroundService
     private readonly WorldSettings _settings;
     private readonly ILogger<WorldHost> _logger;
     private readonly Stopwatch _clock = new();
+    private readonly bool _traceParry = Environment.GetEnvironmentVariable("MSERVER_ONLINE_PARRY_TRACE") == "1";
     private readonly LoopbackKcpServer _transport;
     private readonly WorldSimulation _world;
     private readonly Dictionary<int, long> _pending = new();
@@ -136,9 +137,9 @@ internal sealed class WorldHost : BackgroundService
                         }
                         else
                         {
-                            Broadcast(MessageId.WorldPartyActionState, result, KcpChannel.Reliable);
                             if (activeBefore != party.ActiveRole && result.Role != party.ActiveRole)
-                                Broadcast(MessageId.WorldPartyActionState, party.DescribeActive(result.Sequence), KcpChannel.Reliable);
+                                result.SwitchIncoming = party.DescribeSwitchIncoming(result.Sequence);
+                            Broadcast(MessageId.WorldPartyActionState, result, KcpChannel.Reliable);
                         }
                         break;
                 }
@@ -231,6 +232,9 @@ internal sealed class WorldHost : BackgroundService
         if (actor.Party != null)
         {
             actor.Party.ResourcesChanged += state => Send(peer, MessageId.WorldPartyActionState, 0, state);
+            actor.Party.ActionChanged += state => Broadcast(MessageId.WorldPartyActionState, state, KcpChannel.Reliable);
+            if (_traceParry)
+                actor.Party.ParryTrace = detail => _logger.LogInformation("[ParryTrace] Entity={Entity} {Detail}", actor.EntityId, detail);
             if (_logger.IsEnabled(LogLevel.Trace))
                 actor.Party.PoseTrace = detail => _logger.LogTrace("Party displacement rejected. {Detail}", detail);
         }

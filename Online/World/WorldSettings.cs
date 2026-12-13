@@ -5,7 +5,7 @@ namespace MServer.Online;
 /// <summary>首版联调地图的网络及运动参数。</summary>
 internal sealed record WorldSettings(ushort Port, WorldMapCatalog? Actions = null, PartyActionCatalog? PartyActions = null)
 {
-    public const uint Version = 1;
+    public const uint Version = 3;
     public const string Host = "127.0.0.1";
     public const string MapId = "first-plaza";
     public const uint LegacyMapRevision = 1;

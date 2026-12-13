@@ -10,15 +10,18 @@ internal sealed class WorldEnemy : IPartyCombatTarget
     private readonly PartyActionCatalog _catalog;
     private readonly JsonElement _config;
     private readonly Func<long> _allocateId;
-    private readonly Func<long, int, WorldPose?> _findAttacker;
     private readonly JsonElement[] _attacks;
     private readonly Dictionary<(string Clip, int Round), HashSet<(long Entity, int Role)>> _contacts = [];
+    private readonly List<PendingStrike> _pendingStrikes = [];
+    private sealed record PendingStrike(WorldPartyActor Party, ulong Instance, ulong DueTick, PartyHitTimeline.Sample Hit,
+        List<(int Role, Vector2 Direction)> Targets, bool MayParry);
     private readonly Dictionary<string, float> _clipYaw = new(StringComparer.Ordinal);
     private readonly Dictionary<(long Entity, string Clip), WorldPartyActor> _warnings = [];
     private PartyActionCatalog.ActionAsset _action = null!;
     private JsonElement[] _motion = [], _loopMotion = [];
     private WorldCombatTarget _body = null!;
     private ulong _tick, _started, _instance, _ready, _respawn, _stunUntil;
+    private long _attackTarget;
     private long _now;
     private float _yaw;
     private double _daze;
@@ -34,12 +37,11 @@ internal sealed class WorldEnemy : IPartyCombatTarget
     internal event Action<WorldPartyActionState>? Changed;
     internal event Action<WorldCombatHit>? Hit;
 
-    public WorldEnemy(PartyActionCatalog catalog, Func<long> allocateId, Func<long, int, WorldPose?> findAttacker)
+    public WorldEnemy(PartyActionCatalog catalog, Func<long> allocateId)
     {
         _catalog = catalog;
         _config = catalog.Enemy;
         _allocateId = allocateId;
-        _findAttacker = findAttacker;
         _attacks = _config.Items("attacks").ToArray();
         if (_attacks.Length == 0 || _attacks.Any(a => !_catalog.HasAction(a.Text("action")) || a.Real("range") <= 0))
             throw new InvalidDataException("敌人攻击序列缺少动作或有效射程。");
@@ -113,6 +115,7 @@ internal sealed class WorldEnemy : IPartyCombatTarget
     internal void Step(ulong tick, long now, IReadOnlyList<WorldPartyActor> parties)
     {
         _tick = tick; _now = now;
+        ResolvePendingStrikes();
         if (!Alive)
         {
             if (tick < _respawn || parties.Count == 0) return;
@@ -160,6 +163,7 @@ internal sealed class WorldEnemy : IPartyCombatTarget
         if (target != null && tick >= _ready && distance <= entry.Real("range"))
         {
             Face(target);
+            _attackTarget = target.EntityId;
             Play(entry.Text("action"), true);
             PublishWarnings(parties);
             return;
@@ -246,24 +250,29 @@ internal sealed class WorldEnemy : IPartyCombatTarget
         {
             if (clip.Text("type") != "AttackWarningClip" || clip.Number("startUs") > _phase || clip.Number("endUs") <= _phase) continue;
             string id = clip.Text("clipId");
-            var hit = _action.Hits.Samples.FirstOrDefault(s => s.Time >= clip.Number("startUs"));
+            var hit = _action.Hits.Samples.FirstOrDefault(s => s.Hit == 0 && s.Time >= clip.Number("startUs"));
+            if (hit == null) continue;
+            ulong impact = _started + Ticks(hit.Time / 1e6);
+            if (_tick >= impact) continue;
             foreach (var party in parties)
             {
+                if (party.Active.EntityId != _attackTarget) continue;
                 var key = (party.Active.EntityId, id);
                 if (!_warnings.TryAdd(key, party)) continue;
                 party.OpenThreat(new WorldPartyThreat
                 {
                     SourceEntityId = EntityId, SourceInstance = _instance, ClipId = id,
                     X = _body.X, Z = _body.Z, Yaw = _yaw, ClipDataJson = clip.Field("data").GetRawText(),
-                    ImpactTick = _started + Ticks((hit?.Time ?? clip.Number("endUs")) / 1e6),
-                    ExpiresTick = _started + Ticks(_action.Duration / 1e6)
-                });
+                    ImpactTick = impact,
+                    ExpiresTick = Math.Min(impact, _started + Ticks(clip.Number("endUs") / 1e6))
+                }, _tick);
             }
         }
     }
 
     internal void Forget(WorldPartyActor party)
     {
+        _pendingStrikes.RemoveAll(strike => strike.Party == party);
         foreach (var key in _warnings.Where(x => x.Value == party).Select(x => x.Key).ToArray()) _warnings.Remove(key);
     }
 
@@ -278,21 +287,56 @@ internal sealed class WorldEnemy : IPartyCombatTarget
             if (!_contacts.TryGetValue(key, out var contacts)) _contacts.Add(key, contacts = []);
             foreach (var party in parties)
             {
+                ulong settle = party.SettlementTick(EntityId, instance, _tick);
+                bool mayParry = hit.Hit == 0 && party.Active.EntityId == _attackTarget;
+                if (settle <= _tick && mayParry &&
+                    party.TryResolveParry(party.ActiveRole, EntityId, instance, _tick, _now))
+                {
+                    if (_instance != instance) return;
+                    continue;
+                }
+                List<(int Role, Vector2 Direction)>? delayed = settle > _tick ? [] : null;
                 foreach (var pose in party.VisiblePoses)
                 {
                     var victim = (pose.EntityId, pose.PartyRole);
                     if (hit.Hit == 0)
                     {
-                        if (!party.IsAlive(pose.PartyRole) || hit.Limit > 0 && contacts.Count >= hit.Limit ||
+                        if (!party.CanBeHit(pose.PartyRole) || hit.Limit > 0 && contacts.Count >= hit.Limit ||
                             !PartyCombatTarget.OverlapsBody(new WorldCombatTarget { X = pose.X, Z = pose.Z, Y = .9f, Radius = .35f, HalfHeight = .9f },
                                 _body.X, _body.Z, _yaw, _clipYaw[hit.Clip], hit)) continue;
                         contacts.Add(victim);
                     }
                     else if (!contacts.Contains(victim)) continue;
-                    party.ReceiveHit(pose.PartyRole, hit.Detect.Number("hitEffectId"), hit.Hit,
-                        _config.Real("attack"), _body.X, _body.Z, 0, _tick, _now, EntityId, instance);
-                    if (_instance != instance) return;
+                    var direction = PartyDefense.TowardsHitSource(_body.X, _body.Z, _yaw, _clipYaw[hit.Clip], pose.X, pose.Z, hit);
+                    if (delayed != null) delayed.Add((pose.PartyRole, direction));
+                    else
+                    {
+                        party.ReceiveHit(pose.PartyRole, hit.Detect.Number("hitEffectId"), hit.Hit,
+                            _config.Real("attack"), direction, _tick, _now, EntityId, instance);
+                        if (_instance != instance) return;
+                    }
                 }
+                if (delayed != null)
+                    _pendingStrikes.Add(new(party, instance, settle, hit, delayed, mayParry));
+            }
+        }
+    }
+
+    private void ResolvePendingStrikes()
+    {
+        if (_pendingStrikes.Count == 0) return;
+        var ready = _pendingStrikes.Where(s => s.DueTick <= _tick || s.Instance != _instance).ToArray();
+        foreach (var strike in ready)
+        {
+            _pendingStrikes.Remove(strike);
+            if (strike.Instance != _instance || !Alive) continue;
+            if (strike.MayParry && strike.Party.TryResolveParry(strike.Party.ActiveRole, EntityId, strike.Instance, _tick, _now))
+                continue;
+            foreach (var target in strike.Targets)
+            {
+                strike.Party.ReceiveHit(target.Role, strike.Hit.Detect.Number("hitEffectId"), strike.Hit.Hit,
+                    _config.Real("attack"), target.Direction, _tick, _now, EntityId, strike.Instance);
+                if (_instance != strike.Instance) break;
             }
         }
     }
@@ -301,7 +345,10 @@ internal sealed class WorldEnemy : IPartyCombatTarget
 
     public double? Distance(float x, float z, bool locked)
     {
-        double range = _catalog.Data.Field("lockConfig").Real(locked ? "LoseRadius" : "LockRadius");
+        // 与客户端 TargetLocker 和练习靶一致，避免脱锁半径小于入锁半径时逐次翻转。
+        var cfg = _catalog.Data.Field("lockConfig");
+        double range = cfg.Real("LockRadius");
+        if (locked) range = Math.Max(range, cfg.Real("LoseRadius"));
         double distance = double.Hypot(x - _body.X, z - _body.Z);
         return Alive && distance <= range ? double.Hypot(distance, _body.Y) : null;
     }
@@ -310,37 +357,49 @@ internal sealed class WorldEnemy : IPartyCombatTarget
         Alive && PartyCombatTarget.OverlapsBody(_body, x, z, yaw, initialYaw, sample);
 
     public void Apply(long entity, int role, ulong instance, int actionId, PartyHitTimeline.Sample sample,
-        ulong tick, int offset, PartyActionAuthority authority)
+        ulong tick, int offset, PartyActionAuthority authority, Vector2 towardsSource)
     {
         int effect = sample.Detect.Number("hitEffectId");
-        foreach (var entry in _catalog.HitEffects.GetValueOrDefault(effect).Items("effects"))
-            if (entry.Number("EffectTarget") == 2 && entry.Number("EffectType") == 2 && PartyHitTimeline.Applies(entry, sample.Hit))
-                authority.ModifyResource(role, entry.Number("AttrId"), entry.Real("Value"));
-        Receive(effect, sample.Hit, _catalog.Definition(role).Data.Field("baseStats").Real("atk_base"),
-            entity, instance, actionId, sample.Clip, tick, offset);
+        Receive(effect, sample.Hit, authority.Stats(role).Attack,
+            entity, instance, actionId, sample.Clip, tick, offset, towardsSource, authority, role, sample.Round);
     }
 
     internal void Counter(long source, int effect, WorldPartyActor party)
     {
         if (source == EntityId && _action.Hits.Samples.FirstOrDefault() is { } hit)
-            Receive(effect, 0, _catalog.Definition(party.ActiveRole).Data.Field("baseStats").Real("atk_base"),
-            party.Active.EntityId, party.Active.Instance, _catalog.Action(party.Active.ActionGuid).Data.Number("id"), hit.Clip, _tick, 0);
+        {
+            var active = party.Active;
+            var direction = new Vector2(active.Pose.X - _body.X, active.Pose.Z - _body.Z);
+            Receive(effect, 0, party.Stats(party.ActiveRole).Attack,
+                active.EntityId, active.Instance, _catalog.Action(active.ActionGuid).Data.Number("id"), hit.Clip, _tick, 0, direction);
+        }
     }
 
-    private void Receive(int effect, int index, double attack, long entity, ulong instance, int actionId, string clip, ulong tick, int offset)
+    private void Receive(int effect, int index, double attack, long entity, ulong instance, int actionId, string clip, ulong tick, int offset, Vector2 towardsSource,
+        PartyActionAuthority? authority = null, int role = 0, int round = 0)
     {
         if (!Alive) return;
         var defense = PartyDefense.At(_catalog, _config, _action, _phase);
         if (defense.Interception != PartyHitOutcome.Hit) return;
         float before = _body.Hp;
+        double previousDaze = _daze;
+        double excess = authority?.VoltageExcess(role, effect) ?? 0;
+        ulong previousInstance = _instance;
         int reaction = 0;
         foreach (var entry in _catalog.HitEffects.GetValueOrDefault(effect).Items("effects"))
         {
+            // 整个有效段只判断一次防御。允许纯收益片段和致死段，反击仍只处理受击方。
+            if (entry.Number("EffectTarget") == 2)
+            {
+                if (authority != null && entry.Number("EffectType") == 2 && PartyHitTimeline.Applies(entry, index))
+                    authority.ApplyHitResource(role, instance, entry, clip, round, index);
+                continue;
+            }
             if (entry.Number("EffectTarget") != 1 || !PartyHitTimeline.Applies(entry, index)) continue;
             if (entry.Number("EffectType") == 1)
-                _body.Hp = Math.Max(0, _body.Hp - (float)PartyHitTimeline.Damage(attack, entry, _config.Real("defense")));
+                _body.Hp = Math.Max(0, _body.Hp - (float)PartyHitTimeline.Damage(attack, entry, _config.Real("defense"), excess));
             if (entry.Number("EffectType") == 2 && entry.Number("AttrId") == 310 && _stunUntil == 0)
-                _daze = Math.Clamp(_daze + entry.Real("Value"), 0, _config.Real("maxDaze"));
+                _daze = Math.Clamp(_daze + entry.Real("Value") * (1 + excess * .005), 0, _config.Real("maxDaze"));
             if (!defense.SuperArmor && entry.Number("InterruptLevel") > 0 && entry.Number("InterruptLevel") >= defense.Resilience)
                 reaction = entry.Number("HitReaction");
         }
@@ -362,15 +421,16 @@ internal sealed class WorldEnemy : IPartyCombatTarget
         }
         else if (_stunUntil == 0 && reaction != 0)
         {
-            var source = _findAttacker(entity, 0);
-            double horizontal = source == null ? 0 : Math.IEEERemainder(
-                Math.Atan2(source.X - _body.X, source.Z - _body.Z) * 180 / Math.PI - _yaw, 360);
-            string guid = PartyDefense.Reaction(_config, reaction, horizontal, 0);
+            string guid = PartyDefense.Reaction(_config, reaction, towardsSource, _yaw, out float yaw);
             if (guid.Length != 0)
             {
                 if (_attacking) FinishAttack();
+                _yaw = yaw;
                 Play(guid);
             }
         }
+        // 霸体或无硬直时没有 Play 广播，仍需把本次失衡变化同步给所有观察端。
+        if (Alive && _instance == previousInstance && _daze != previousDaze)
+            Changed?.Invoke(State());
     }
 }

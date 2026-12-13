@@ -2,25 +2,26 @@ using System.Text.Json;
 
 namespace MServer.Online;
 
-/// <summary>队伍共享支援点，各成员独立持有能量和角色配置的属性。技能行沿用正式表的条件和固定费用。</summary>
+/// <summary>队伍共享支援点，各成员独立持有能量和角色配置的属性。按正式表结算固定费用与当前值百分比。</summary>
 internal sealed class PartySkillResources
 {
-    private const int Energy = 110, AssistPoint = 300;
+    private const int Energy = 110, Decibel = 150, AssistPoint = 300, Voltage = 2020;
+    private const int FixedValue = 0, PercentCurrent = 2;
     private sealed class Value(double amount, double min, double max)
     {
         internal double Current = Math.Clamp(amount, min, max);
         internal void Add(double delta) => Current = Math.Clamp(Current + delta, min, max);
     }
-    private sealed class Member
+    private sealed class Member(PartyRoleStats stats)
     {
+        internal PartyRoleStats Stats { get; } = stats;
         internal readonly Dictionary<int,Value> Values = [];
-        internal double Regen;
-        internal long LastTick = -1;
+        internal double Regen, VoltageSpent, DecibelRate;
     }
     private readonly Dictionary<int,Member> _members = [];
     private readonly IReadOnlyDictionary<int, JsonElement> _skills;
 
-    internal PartySkillResources(PartyActionCatalog catalog, IReadOnlyList<int> members)
+    internal PartySkillResources(PartyActionCatalog catalog, IReadOnlyList<int> members, IReadOnlyDictionary<int, int> levels)
     {
         _skills = catalog.Skills;
         var assist = new Value(6, 0, 6);
@@ -28,10 +29,12 @@ internal sealed class PartySkillResources
         {
             var data = catalog.Definition(role).Data;
             var energy = data.GetProperty("energyStats");
-            var state = new Member { Regen = energy.Real("energy_regen_sec") };
-            double hp = data.Field("baseStats").Real("hp_base");
+            var stats = PartyRoleStats.AtLevel(data.GetProperty("baseStats"), levels[role]);
+            var state = new Member(stats) { Regen = energy.Real("energy_regen_sec"), DecibelRate = energy.Real("decibel_gen_rate") };
+            double hp = stats.MaxHp;
             state.Values[10] = new(hp, 0, hp);
             state.Values[Energy] = new(energy.Real("energy_init"), 0, energy.Real("energy_max"));
+            state.Values[Decibel] = new(0, 0, 3000);
             state.Values[AssistPoint] = assist;
             foreach (var row in data.GetProperty("specialStats").Items("custom_attributes"))
                 state.Values.Add(row.Number("attr_id"), new(row.Real("init_val"), row.Real("min_val"), row.Real("max_val")));
@@ -39,19 +42,29 @@ internal sealed class PartySkillResources
         }
     }
 
+    internal PartyRoleStats Stats(int role) => _members[role].Stats;
+    // 突刺和收招的受击动作不同，但共享起手时的电压快照。
+    internal double VoltageExcess(int role, int effect) =>
+        effect is 1050080 or 1050081 ? Math.Clamp(_members[role].VoltageSpent - 75, 0, 25) : 0;
+
     internal bool IsAlive(int role) => _members[role].Values[10].Current > 0;
 
-    internal void Tick(int role, long now)
+    // 只由世界固定步驱动。后台成员与前台同速，死亡期间不累计。
+    internal void Advance(ulong ticks)
     {
-        var member = _members[role];
-        if (now <= member.LastTick) return;
-        if (member.LastTick >= 0) member.Values[Energy].Add(member.Regen * (now - member.LastTick) / 1000);
-        member.LastTick = now;
+        double seconds = ticks / (double)WorldSettings.TickRate;
+        foreach (var member in _members.Values)
+            if (member.Values[10].Current > 0)
+                member.Values[Energy].Add(member.Regen * seconds);
     }
 
     internal void Modify(int role, int attribute, double amount)
     {
-        if (_members[role].Values.TryGetValue(attribute, out var value)) value.Add(amount);
+        if (!_members[role].Values.TryGetValue(attribute, out var value)) return;
+        if (attribute == Decibel && amount > 0) amount *= _members[role].DecibelRate;
+        value.Add(amount);
+        // 与单机逐击获电精度一致，确保刚好达到 75 点时允许强化。
+        if (attribute == Voltage) value.Current = Math.Round(value.Current, 3);
     }
 
     internal IReadOnlyDictionary<int,double> Snapshot(int role) =>
@@ -73,13 +86,32 @@ internal sealed class PartySkillResources
             };
             if (!matches) return false;
         }
-        return skill.GetProperty("cost").EnumerateArray().All(c => Math.Abs(c.Real("amount")) <= .0001 ||
-            c.Number("cost_type") == 0 && member.Values.ContainsKey(c.Number("attr_id")));
+        foreach (var cost in skill.GetProperty("cost").EnumerateArray())
+        {
+            double amount = cost.Real("amount");
+            if (Math.Abs(amount) <= .0001) continue;
+            if (!member.Values.ContainsKey(cost.Number("attr_id"))) return false;
+            int type = cost.Number("cost_type");
+            if (type != FixedValue && (type != PercentCurrent || amount < 0 || amount > 100)) return false;
+        }
+        return true;
     }
 
     internal void Commit(int role, int actionId)
     {
+        var member = _members[role];
         foreach (var cost in _skills[actionId].GetProperty("cost").EnumerateArray())
-            if (Math.Abs(cost.Real("amount")) > .0001) Modify(role, cost.Number("attr_id"), -cost.Real("amount"));
+        {
+            double amount = cost.Real("amount");
+            if (Math.Abs(amount) <= .0001) continue;
+            int id = cost.Number("attr_id");
+            var value = member.Values[id];
+            if (cost.Number("cost_type") == PercentCurrent)
+            {
+                amount = value.Current * (amount / 100);
+                if (id == Voltage) member.VoltageSpent = amount;
+            }
+            value.Add(-amount);
+        }
     }
 }

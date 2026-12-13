@@ -249,6 +249,20 @@ message WorldPose {
   int32 party_skipped_us = 11;
 }
 
+message WorldPartyThreatKey {
+  int64 source_entity_id = 1;
+  uint64 source_instance = 2;
+  string clip_id = 3;
+}
+
+enum PartySwitchOutcome {
+  PARTY_SWITCH_OUTCOME_NONE = 0;
+  PARTY_SWITCH_OUTCOME_NORMAL = 1;
+  PARTY_SWITCH_OUTCOME_PARRY = 2;
+  PARTY_SWITCH_OUTCOME_EVASION = 3;
+  PARTY_SWITCH_OUTCOME_QUICK_AID = 4;
+}
+
 message WorldPartyActionIntent {
   uint32 sequence = 1;
   uint64 source_instance = 2;
@@ -264,6 +278,8 @@ message WorldPartyActionIntent {
   int64 decision_time_us = 11;
   optional int32 window_timing = 12;
   string window_tag = 13;
+  WorldPartyThreatKey switch_threat = 14;
+  uint64 switch_press_tick = 15;
 }
 message WorldPartyActionState {
   int64 entity_id = 1;
@@ -284,6 +300,15 @@ message WorldPartyActionState {
   string granted_event_guid = 15;
   WorldPartyPlacement placement = 16;
   int32 skipped_us = 17;
+  PartySwitchOutcome switch_outcome = 18;
+  WorldPartyThreatKey switch_threat = 19;
+  bool exit_playing = 20;
+  // 成功切人将切出和切入状态放进同一份可靠消息。
+  WorldPartyActionState switch_incoming = 21;
+  uint64 quick_aid_until_tick = 22;
+  // 普通闪避按角色计次，使用世界时间。过期后次数视为零。
+  int32 evade_count = 23;
+  optional int64 evade_reset_world_ms = 24;
 }
 // 可靠放置用于入场和确有空间跳变的切人。同一角色按代次去重。
 message WorldPartyPlacement {

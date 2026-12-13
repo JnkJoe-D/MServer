@@ -13,8 +13,10 @@ internal sealed class ControlSessions
     private readonly Dictionary<long, string> _activePlayers = new();
     private readonly Dictionary<string, Ticket> _tickets = new(StringComparer.Ordinal);
 
-    internal sealed record Admission(string ConnectionId, Session Session, long PlayerId, int CharacterDefinitionId, int[]? PartyRoles = null);
-    private sealed record Ticket(string ConnectionId, Session Session, int CharacterDefinitionId, long IssuedAt, int[]? PartyRoles);
+    internal sealed record Admission(string ConnectionId, Session Session, long PlayerId, int CharacterDefinitionId,
+        IReadOnlyDictionary<int, int>? PartyLevels = null);
+    private sealed record Ticket(string ConnectionId, Session Session, int CharacterDefinitionId, long IssuedAt,
+        IReadOnlyDictionary<int, int>? PartyLevels);
 
 
     internal sealed class Session
@@ -52,7 +54,8 @@ internal sealed class ControlSessions
         }
     }
 
-    public bool TryIssueTicket(string connectionId, Session expected, int definitionId, out string token, IEnumerable<int>? partyRoles = null,
+    public bool TryIssueTicket(string connectionId, Session expected, int definitionId, out string token,
+        IReadOnlyDictionary<int, int>? partyLevels = null,
         bool replaceWorld = false)
     {
         lock (_gate)
@@ -65,7 +68,8 @@ internal sealed class ControlSessions
             session.WorldAdmission = null;
             RemoveTicket(session);
             token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
-            _tickets.Add(token, new Ticket(connectionId, session, definitionId, Stopwatch.GetTimestamp(), partyRoles?.Distinct().ToArray()));
+            _tickets.Add(token, new Ticket(connectionId, session, definitionId, Stopwatch.GetTimestamp(),
+                partyLevels == null ? null : new Dictionary<int, int>(partyLevels)));
             session.PendingTicket = token;
             return true;
         }
@@ -85,7 +89,7 @@ internal sealed class ControlSessions
                 current.WorldAdmission != null)
                 return false;
 
-            admission = new Admission(entry.ConnectionId, current, current.PlayerId, entry.CharacterDefinitionId, entry.PartyRoles);
+            admission = new Admission(entry.ConnectionId, current, current.PlayerId, entry.CharacterDefinitionId, entry.PartyLevels);
             current.WorldAdmission = admission;
             return true;
         }

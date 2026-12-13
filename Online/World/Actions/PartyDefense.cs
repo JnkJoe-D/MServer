@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Text.Json;
 
 namespace MServer.Online;
@@ -39,8 +40,34 @@ internal readonly record struct PartyDefense(int Resilience, bool SuperArmor, Pa
         return new((int)Math.Max(0,Math.Round(resilience)), armor, outcome);
     }
 
-    internal static string Reaction(JsonElement role, int kind, double horizontal, double vertical)
+    // 方向模式沿用单机 ATHitHandler，使用同一份检测锚点和片段开始朝向。
+    internal static Vector2 TowardsHitSource(float x, float z, float yaw, float initialYaw,
+        float targetX, float targetZ, PartyHitTimeline.Sample sample)
     {
+        var origin = new Vector2(x, z);
+        var target = new Vector2(targetX, targetZ);
+        var direction = sample.HitDirectionMode switch
+        {
+            1 => origin + Rotate(new Vector2(sample.Anchor.X, sample.Anchor.Z), yaw) - target,
+            2 => -Rotate(sample.CustomHitDirection, initialYaw),
+            _ => origin - target
+        };
+        if (direction.LengthSquared() < .0001f && sample.HitDirectionMode == 1) direction = origin - target;
+        return direction.LengthSquared() < .0001f ? -Rotate(Vector2.UnitY, yaw) : direction;
+    }
+
+    private static Vector2 Rotate(Vector2 v, float yaw)
+    {
+        var (sin, cos) = Math.SinCos(yaw * Math.PI / 180);
+        return new((float)(v.X * cos + v.Y * sin), (float)(v.Y * cos - v.X * sin));
+    }
+
+    internal static string Reaction(JsonElement role, int kind, Vector2 towardsSource, float currentYaw, out float yaw)
+    {
+        float sourceYaw = towardsSource.LengthSquared() < .0001f ? currentYaw
+            : (float)(Math.Atan2(towardsSource.X, towardsSource.Y) * 180 / Math.PI);
+        double horizontal = Math.IEEERemainder(sourceYaw - currentYaw, 360);
+        yaw = currentYaw;
         var entries = role.Items("hitReactions").ToArray();
         var visited = new HashSet<int>();
         while (kind != 0 && visited.Add(kind))
@@ -49,12 +76,16 @@ internal readonly record struct PartyDefense(int Resilience, bool SuperArmor, Pa
             if (Slots.Any(s => entry.Text(s).Length > 0))
             {
                 bool back = Math.Abs(horizontal) > 90;
-                string? slot = vertical > 25 ? Slots[back ? 6 : 4] : vertical < -25 ? Slots[back ? 7 : 5] : null;
-                if (slot != null && entry.Text(slot).Length > 0) return entry.Text(slot);
-                slot = horizontal is < -45 and > -135 ? Slots[2] : horizontal is > 45 and < 135 ? Slots[3] : null;
-                if (slot != null && entry.Text(slot).Length > 0) return entry.Text(slot);
-                if (back && entry.Text(Slots[1]).Length > 0) return entry.Text(Slots[1]);
-                return entry.Text(Slots[0]).Length > 0 ? entry.Text(Slots[0]) : entry.Text(Slots[1]);
+                string? side = horizontal is < -45 and > -135 ? Slots[2] :
+                    horizontal is > 45 and < 135 ? Slots[3] : null;
+                bool hasSide = side != null && entry.Text(side).Length > 0;
+                string action = hasSide ? entry.Text(side!) : back && entry.Text(Slots[1]).Length > 0
+                    ? entry.Text(Slots[1]) : entry.Text(Slots[0]).Length > 0 ? entry.Text(Slots[0]) : entry.Text(Slots[1]);
+                bool frontFallback = !hasSide && (Math.Abs(horizontal) > 45) &&
+                    (!back || entry.Text(Slots[1]).Length == 0) && entry.Text(Slots[0]).Length != 0;
+                int policy = entry.Number("turnaroundPolicy");
+                if (policy == 1 || (policy == 0 && frontFallback)) yaw = sourceYaw;
+                return action;
             }
             int fallback = entry.Number("fallbackType");
             if (fallback != 0 && fallback != kind) { kind = fallback; continue; }

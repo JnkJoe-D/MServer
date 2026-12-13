@@ -8,7 +8,7 @@ namespace MServer.Online;
 internal sealed class PartyHitTimeline
 {
     internal sealed record Sample(string Clip, int Round, int Hit, int Time, JsonElement Detect,
-        JsonElement Scope, Vector3 Anchor, int Limit);
+        JsonElement Scope, Vector3 Anchor, int Limit, int HitDirectionMode, Vector2 CustomHitDirection);
     internal IReadOnlyList<Sample> Samples { get; }
     internal PartyHitTimeline(JsonElement action)
     {
@@ -25,6 +25,7 @@ internal sealed class PartyHitTimeline
             int start = clip.Number("startUs"), duration = clip.Number("endUs") - start;
             int count = policy.Number("detectFrequency") == 0 ? 1 : policy.Number("times");
             var detects = policy.Items("detects").ToArray();
+            var direction = Vec(policy.Field("customHitDirection"));
             var offsets = anchors.GetValueOrDefault(id).Items("samples").ToArray();
             if (scope.Number("bindPoint") != 0 && offsets.Length == 0)
                 throw new InvalidDataException($"命中片段 {id} 缺少骨骼取样。");
@@ -37,17 +38,22 @@ internal sealed class PartyHitTimeline
                     Math.Max(1, detect.Number("multiHitCount")) : 1;
                 for (int i = 0; i < hits; i++)
                     list.Add(new(id, round, i, time + (int)Math.Round(1e6 * i * detect.Real("multiHitDuration") / hits),
-                        detect, scope, offset, policy.Number("maxHitTargets")));
+                        detect, scope, offset, policy.Number("maxHitTargets"), policy.Number("hitDirectionMode"),
+                        new Vector2(direction.X, direction.Y)));
             }
         }
         Samples = list.OrderBy(s => s.Time).ToArray();
     }
 
+    // 与 Luban EffectTriggerPolicy 一致。通过防御和概率检查后再登记收益。
+    internal const int OncePerAction = 4;
+    internal const int OncePerStrike = 5;
+
     internal static bool Applies(JsonElement effect, int index) =>
         (index == 0 || effect.Number("TriggerPolicy") != 2) && effect.Real("Chance") > 0 &&
         (effect.Real("Chance") >= 1 || Random.Shared.NextDouble() < effect.Real("Chance"));
-    internal static double Damage(double attack, JsonElement entry, double defense) =>
-        Math.Max(1, attack * entry.Real("Value") - defense);
+    internal static double Damage(double attack, JsonElement entry, double defense, double excess = 0) =>
+        Math.Max(1, attack * entry.Real("Value") - defense) * (1 + excess * .01);
 
     internal static Vector3 Vec(JsonElement value) => new((float)value.Real("x"), (float)value.Real("y"), (float)value.Real("z"));
     private static Vector3 BoneAt(JsonElement[] points, int time)
@@ -69,7 +75,7 @@ internal interface IPartyCombatTarget
     double? Distance(float x, float z, bool locked);
     bool Overlaps(float x, float z, float yaw, float initialYaw, PartyHitTimeline.Sample sample);
     void Apply(long entity, int role, ulong instance, int actionId, PartyHitTimeline.Sample sample,
-        ulong tick, int offset, PartyActionAuthority authority);
+        ulong tick, int offset, PartyActionAuthority authority, Vector2 towardsSource);
 }
 
 internal sealed class PartyCombatTarget : IPartyCombatTarget
@@ -134,7 +140,7 @@ internal sealed class PartyCombatTarget : IPartyCombatTarget
     }
 
     public void Apply(long entity, int role, ulong instance, int actionId, PartyHitTimeline.Sample sample,
-        ulong tick, int offset, PartyActionAuthority authority)
+        ulong tick, int offset, PartyActionAuthority authority, Vector2 towardsSource)
     {
         if (_state.Hp <= 0) return;
         int effectId = sample.Detect.Number("hitEffectId");
@@ -146,10 +152,10 @@ internal sealed class PartyCombatTarget : IPartyCombatTarget
             int type = e.Number("EffectType"), target = e.Number("EffectTarget");
             if (type == 1 && target == 1)
             {
-                double attack = _catalog.Definition(role).Data.Field("baseStats").Real("atk_base");
-                _state.Hp = Math.Max(0, _state.Hp - (float)PartyHitTimeline.Damage(attack, e, _defense));
+                double attack = authority.Stats(role).Attack;
+                _state.Hp = Math.Max(0, _state.Hp - (float)PartyHitTimeline.Damage(attack, e, _defense, authority.VoltageExcess(role, effectId)));
             }
-            if (type == 2 && target == 2) authority.ModifyResource(role, e.Number("AttrId"), e.Real("Value"));
+            if (type == 2 && target == 2) authority.ApplyHitResource(role, instance, e, sample.Clip, sample.Round, sample.Hit);
         }
         if (before <= _state.Hp) return;
         Hit?.Invoke(new() { TargetEntityId = _state.EntityId, TargetRevision = ++_state.Revision, RemainingHp = _state.Hp,
