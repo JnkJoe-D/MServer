@@ -11,7 +11,10 @@ internal sealed class WorldPartyActor
         public required int Role;
         public required string Guid;
         public ulong Instance = 1;
+        public ulong LastPerfectEvade;
         public ulong StartedTick;
+        public long DelayUs, StartDelayUs;
+        public readonly HitStopClock HitStops = new();
         public int EntryUs, SkippedUs, CurrentPhase;
         public float X, Z, Yaw;
         public bool Visible;
@@ -22,11 +25,15 @@ internal sealed class WorldPartyActor
         public WorldPartyPlacement Placement = new();
         public bool TargetLocked;
         public ulong ExitDeadline;
+        public long ExitDelayUs;
         public bool PlayingExit;
+        public bool PendingAttackExit;
+        public bool HideOnExit;
         public string PendingLaunchReaction = "";
         public ulong QuickAidUntilTick;
 
         public int NextHit;
+        public readonly Dictionary<string, (Vector2 Position, long? Target)> PathOrigins = [];
         public readonly Dictionary<string,float> ClipYaw = [];
         public readonly HashSet<(string Clip, int Round, long Target)> HitRounds = [];
     }
@@ -53,6 +60,7 @@ internal sealed class WorldPartyActor
     public event Action<WorldPartyActionState>? ResourcesChanged;
     internal event Action<WorldPartyActionState>? ActionChanged;
     internal Action<string>? PoseTrace;
+    internal Action<string>? InheritedRouteRejected;
     internal Action<string>? ParryTrace;
     private uint _parrySwitchSequence;
     private readonly Dictionary<int, Member> _members = new();
@@ -93,6 +101,99 @@ internal sealed class WorldPartyActor
         }
     }
 
+    internal WorldChainAttack? Chains { get; init; }
+    internal IEnumerable<WorldPartyActor>? Parties { get; init; }
+    internal long EntityId => _entity;
+    private bool ChoosingChain => Chains?.Window?.OwnerEntity == _entity;
+
+    internal int[] ChainCandidates() => _authority.Roles.Where(role =>
+    {
+        if (role == ActiveRole || !IsAlive(role)) return false;
+        string action = _catalog.Definition(role).Data.Text("chainAttackActionGuid");
+        return action.Length != 0 && _authority.CanUseSkill(role, action);
+    }).ToArray();
+
+    internal void ClearChainInput()
+    {
+        _switchPress = null;
+        _authority.ClearChainInput();
+    }
+
+    internal void AdvanceActionClocks(PartyChainWindow? window, ulong tick)
+    {
+        foreach (var member in _members.Values)
+        {
+            long step = WorldSettings.StepUs;
+            if (window != null && window.OwnerEntity == _entity && member.Role == ActiveRole &&
+                ActiveRole == window.OwnerRole && tick > window.StartTick && tick <= window.DeadlineTick)
+                step = step * window.ScalePermille / 1000;
+            long advanced = member.HitStops.Advance(WorldSettings.StepUs, step);
+            member.DelayUs += WorldSettings.StepUs - advanced;
+            if (member.ExitDeadline == 0 || advanced == step) continue;
+            // 退场兜底与切出事件授权一起延长。累加不足一个世界步的顿帧，避免逐击向上取整。
+            member.ExitDelayUs += step - advanced;
+            if (member.ExitDelayUs >= WorldSettings.StepUs)
+            {
+                member.ExitDelayUs -= WorldSettings.StepUs;
+                member.ExitDeadline++;
+                _authority.ExtendAttackExit(member.Role, _switchOutEvent, WorldSettings.StepUs / 1000);
+            }
+        }
+    }
+
+    // 仅在命中通过防御裁决后调用。远端由累计扣时插值，本机按可靠通知驱动角色时钟。
+    internal void StopOnContact(int role, HitStopSpec stop)
+    {
+        if (stop.DurationUs <= 0) return;
+        var member = _members[role];
+        member.HitStops.Add(stop);
+        if (_target is WorldEnemy enemy) enemy.AddHitStop(stop);
+        ResourcesChanged?.Invoke(new WorldPartyActionState
+        {
+            EntityId = _entity, Role = role, ActiveRole = ActiveRole, Instance = member.Instance,
+            HitStop = new WorldPartyHitStop { DurationUs = stop.DurationUs, Scale = stop.Scale }
+        });
+    }
+
+    internal bool TryStartChain(int role, WorldCombatTarget target, ulong tick, long nowMs,
+        IEnumerable<WorldPartyActor> parties)
+    {
+        if (!_members.TryGetValue(role, out var incoming)) return false;
+        var outgoing = _members[ActiveRole];
+        string action = _catalog.Definition(role).Data.Text("chainAttackActionGuid");
+        if (!TryTargetSide(outgoing, incoming, target, parties, out var spot)) return false;
+        if (!_authority.TryCommitChain(role, incoming.Guid, action, nowMs)) return false;
+
+        _parry = null;
+        _switchThreat = null;
+        _switchPress = null;
+        _switchOutcome = PartySwitchOutcome.ChainAttack;
+        if (DelaysAttackExit(outgoing, tick))
+        {
+            outgoing.PendingAttackExit = true;
+            outgoing.HideOnExit = true;
+            ScheduleAttackExit(outgoing, tick, nowMs);
+        }
+        else Retire(outgoing, tick, nowMs);
+        _authority.FinishExit(role, _switchOutEvent);
+        incoming.PendingAttackExit = false;
+        incoming.HideOnExit = false;
+        incoming.ExitDeadline = 0;
+        incoming.PlayingExit = false;
+        incoming.Visible = true;
+        Place(incoming, spot.X, spot.Z, spot.Yaw, tick);
+        BeginAction(incoming, action, 0, tick);
+        RefreshTarget(incoming, tick);
+        return true;
+    }
+
+    internal void PublishChainSwitch(int outgoing)
+    {
+        var state = Describe(_members[outgoing], _lastIntent);
+        state.SwitchIncoming = DescribeSwitchIncoming(_lastIntent);
+        ActionChanged?.Invoke(state);
+    }
+
     internal bool IsAlive(int role) => _authority.IsAlive(role);
     internal PartyRoleStats Stats(int role) => _authority.Stats(role);
     internal bool CanBeHit(int role) => IsAlive(role) && !_members[role].PlayingExit;
@@ -120,6 +221,9 @@ internal sealed class WorldPartyActor
     public IEnumerable<WorldPartyActionState> Members => _members.Values.Select(member => Describe(member));
     public IEnumerable<WorldPose> VisiblePoses => _members.Values.Where(member => member.Visible).Select(Pose);
 
+    private bool IsChainConflict(string guid) => _catalog.Symbol(guid).Text("name") is
+        "SwitchNext" or "SwitchPre" or "LightAttack" or "Evade" or "SpecialSkill" or "Ultimate";
+
     private bool IsSwitchInput(string guid) => _catalog.Symbol(guid).Text("name") is "SwitchNext" or "SwitchPre";
 
     private static long WorldTimeMs(ulong tick) => (long)tick * WorldSettings.StepUs / 1000;
@@ -140,13 +244,18 @@ internal sealed class WorldPartyActor
             return;
         }
         _lastInput = input.Sequence;
-        if (switchPress) _switchPress = (input.Sequence, input.Role, input.DefinitionGuid, nowMs);
         if (input.SampledPose is { } pose && pose.Role == member.Role && pose.Instance == member.Instance)
             ApplyPose(pose, tick);
-        if (switchPress) return;
+        if (ChoosingChain && IsChainConflict(input.DefinitionGuid)) return;
+        if (switchPress)
+        {
+            _switchPress = (input.Sequence, input.Role, input.DefinitionGuid, nowMs);
+            return;
+        }
         RefreshTarget(member, tick);
         _authority.ObserveInput(input.Role, input.DefinitionGuid, input.Phase, input.Pressed,
-            input.RawX, input.RawY, input.Instance, OnInputClock(input.SampledTimeUs, nowMs), input.Sequence, input.HasSampledPhaseUs ? input.SampledPhaseUs : null, member.Guid, WorldTimeMs(tick));
+            input.RawX, input.RawY, input.Instance, OnInputClock(input.SampledTimeUs, nowMs), input.Sequence, input.HasSampledPhaseUs ? input.SampledPhaseUs : null, member.Guid, WorldTimeMs(tick),
+            input.HasCounterAgeMs ? input.CounterAgeMs : null);
     }
 
     public WorldPartyActionState Accept(WorldPartyActionIntent intent, ulong tick, long nowMs)
@@ -156,15 +265,26 @@ internal sealed class WorldPartyActor
         bool switching = intent.Trigger == "party-switch";
         bool trace = ParryTrace != null && (switching || intent.Trigger == _parryStartTrigger ||
             intent.Trigger.StartsWith("input:", StringComparison.Ordinal) && IsSwitchInput(intent.Trigger[6..]));
+        bool inherited = InheritedRouteRejected != null && _catalog.Action(current.Guid).Data.Number("inheritMode") != 0;
+        string? routeFailure = null;
         void Trace(string detail)
         {
             if (trace)
                 ParryTrace?.Invoke($"intent seq={intent.Sequence} input={intent.InputSequence} tick={tick} recvMs={nowMs} {detail}");
         }
+        void RouteFailure(string detail)
+        {
+            routeFailure = detail;
+            Trace(detail);
+        }
         WorldPartyActionState Reject(string reason)
         {
+            if (inherited)
+                InheritedRouteRejected?.Invoke($"seq={intent.Sequence} input={intent.InputSequence} source={current.Guid}/{current.Instance} route={intent.RouteKey} target={intent.TargetGuid} phaseUs={intent.SourcePhaseUs} reason={reason} {routeFailure}");
             Trace($"rejected reason={reason}");
-            return Describe(current, intent.Sequence, true);
+            var rejected = Describe(current, intent.Sequence, true);
+            rejected.RejectionDetail = $"reason={reason} input={intent.InputSequence} route={intent.RouteKey} target={intent.TargetGuid} phaseUs={intent.SourcePhaseUs} {routeFailure}";
+            return rejected;
         }
 
         if (trace) Trace($"received trigger={intent.Trigger} route={intent.RouteKey} role={intent.Role} active={ActiveRole} source={intent.SourceInstance} confirmed={current.Instance} guid={current.Guid} sourceUs={intent.SourcePhaseUs} decisionUs={intent.DecisionTimeUs}");
@@ -173,6 +293,9 @@ internal sealed class WorldPartyActor
         _lastIntent = intent.Sequence;
 
         if (member == null) return Reject("unknown-member");
+        if (ChoosingChain && (switching || intent.Trigger.StartsWith("input:", StringComparison.Ordinal) &&
+            IsChainConflict(intent.Trigger[6..])))
+            return Reject("chain-choice-pending");
         if (!member.Visible) return Reject("member-hidden");
         if (!switching && member.Instance != intent.SourceInstance) return Reject("source-instance");
         if (intent.Trigger == _parryStartTrigger || intent.Trigger.StartsWith("event:", StringComparison.Ordinal) &&
@@ -181,6 +304,7 @@ internal sealed class WorldPartyActor
 
         int previousActive = ActiveRole;
         string quickAidAction = "";
+        (float X, float Z, float Yaw) quickSpot = default;
         _currentTick = tick;
         if (switching)
         {
@@ -192,6 +316,11 @@ internal sealed class WorldPartyActor
                 QuickAidUntil(member) > tick && member.Instance == intent.SourceInstance)
                 quickAidAction = NextQuickAidAction(member);
             bool quickAid = quickAidAction.Length != 0;
+            // 必须先寻位，再切换前台和消耗支援机会，避免失败时留下半次交接。
+            if (quickAid && (_authority.NextRole(member.Role) is not int next ||
+                _target?.Describe() is not { Hp: > 0 } target ||
+                !TryTargetSide(member, _members[next], target, Parties ?? [this], out quickSpot)))
+                return Reject("quick-aid-no-placement");
             if (!_authority.TryAcceptPartySwitch(member.Role, press.Definition, quickAid ? null : intent.SwitchThreat,
                 intent.SwitchPressTick, nowMs, quickAid))
                 return Reject("switch-role-or-cooldown");
@@ -220,12 +349,24 @@ internal sealed class WorldPartyActor
             if (!IsPoseFresh(member, tick) && intent.TargetGuid.Length > 0 &&
                 _catalog.HasAction(intent.TargetGuid) && _catalog.Action(intent.TargetGuid).Hits.Samples.Count > 0)
                 return Reject("pose-stale-for-action");
+            // 普通切人可由 SwitchAuto 抢先退场。连携只保留攻击续段，不能让旧客户端启动普通切出。
+            bool autoExit = member.ExitDeadline != 0 && intent.Trigger == "auto" &&
+                _catalog.Action(member.Guid).Routes.Any(route => route.Text("routeKey") == intent.RouteKey &&
+                    route.Field("trigger").Field("RequiredWindow").Text("Tag") == "SwitchAuto");
+            if (autoExit && member.HideOnExit) return Reject("chain-exit-is-world-controlled");
             if (!_authority.TryAccept(member.Role, member.Guid, elapsed, intent, nowMs, out int entryUs,
-                OnInputClock(intent.DecisionTimeUs, nowMs), trace ? Trace : null, WorldTimeMs(tick)))
+                OnInputClock(intent.DecisionTimeUs, nowMs), RouteFailure, WorldTimeMs(tick)))
                 return Reject("route-arbitration");
 
             if (intent.TargetGuid.Length > 0)
+            {
+                // 连续自动路由可以延续合轴，被受击等其他动作接管则终止。
+                if (intent.Trigger is not ("auto" or "complete")) member.PendingAttackExit = false;
                 BeginAction(member, intent.TargetGuid, entryUs, tick);
+                if (autoExit) MarkExitPlaying(member, tick);
+                else if (member.PendingAttackExit && member.Guid != _catalog.Root(member.Role))
+                    ScheduleAttackExit(member, tick, nowMs);
+            }
         }
         if (previousActive != ActiveRole)
         {
@@ -233,9 +374,11 @@ internal sealed class WorldPartyActor
             var incoming = _members[ActiveRole];
             var defense = _authority.LastSwitchDefense;
             bool quickAid = quickAidAction.Length != 0;
-            bool resume = incoming.Visible && !incoming.PlayingExit && defense == null && !quickAid;
-            bool place = !incoming.Visible || defense != null || quickAid;
+            bool resume = defense == null && !quickAid && incoming.Visible && incoming.PendingAttackExit &&
+                !incoming.PlayingExit && incoming.ExitDeadline > tick && !InSwitchWindow(incoming, tick, "SwitchExecute");
             _switchThreat = defense != null ? intent.SwitchThreat : null;
+            incoming.PendingAttackExit = false;
+            incoming.HideOnExit = false;
             incoming.ExitDeadline = 0;
             incoming.PlayingExit = false;
             _authority.FinishExit(incoming.Role, _switchOutEvent);
@@ -243,14 +386,15 @@ internal sealed class WorldPartyActor
             if (defense != null || quickAid) Retire(outgoing, tick, nowMs);
             else
             {
+                outgoing.ExitDelayUs = 0;
                 outgoing.ExitDeadline = tick + (ulong)(2500 * 1000 / WorldSettings.StepUs);
-                TryStartExit(outgoing, tick, nowMs);
+                // 只有攻击已捕获切人、尚未到执行窗口时才允许原地切回。受击和闪避也可能延迟退场。
+                outgoing.PendingAttackExit = !TryStartExit(outgoing, tick, nowMs) && DelaysAttackExit(outgoing, tick);
             }
             if (quickAid)
             {
                 _switchOutcome = PartySwitchOutcome.QuickAid;
-                var spot = SwitchPlacement(outgoing, incoming);
-                Place(incoming, spot.X, spot.Z, outgoing.Yaw, tick);
+                Place(incoming, quickSpot.X, quickSpot.Z, quickSpot.Yaw, tick);
                 int entry = Math.Max(0, _catalog.Action(incoming.Guid).Transitions
                     .GetValueOrDefault(quickAidAction).Number("entryUs"));
                 _authority.RecordActionStart(incoming.Role, incoming.Guid, quickAidAction, nowMs);
@@ -273,13 +417,10 @@ internal sealed class WorldPartyActor
             else
             {
                 _switchOutcome = defense == null ? PartySwitchOutcome.Normal : PartySwitchOutcome.Evasion;
-                if (place)
+                if (!resume)
                 {
                     var spot = SwitchPlacement(outgoing, incoming);
                     Place(incoming, spot.X, spot.Z, outgoing.Yaw, tick);
-                }
-                if (!resume)
-                {
                     string signal = _switchOutcome == PartySwitchOutcome.Evasion ? _fallbackEvent : _switchInEvent;
                     if (!TryStartSwitchAction(incoming, signal, tick, nowMs))
                     {
@@ -305,14 +446,48 @@ internal sealed class WorldPartyActor
         return true;
     }
 
+    private bool InSwitchWindow(Member member, ulong tick, string tag)
+    {
+        int phase = Phase(member, tick);
+        foreach (var clip in _catalog.Action(member.Guid).Windows)
+        {
+            var window = clip.Field("data").Field("routewindow");
+            if (window.Text("type") == "ExecuteRouteWindow" && window.Text("Tag") == tag &&
+                phase >= clip.Number("startUs") - 2 && phase <= clip.Number("endUs") + 2) return true;
+        }
+        return false;
+    }
+
+    private bool DelaysAttackExit(Member member, ulong tick) =>
+        _catalog.Action(member.Guid).Hits.Samples.Count != 0 &&
+        InSwitchWindow(member, tick, "SwitchCapture") && !InSwitchWindow(member, tick, "SwitchExecute");
+
+    private void ScheduleAttackExit(Member member, ulong tick, long nowMs)
+    {
+        // 动作正常到执行窗即切出。无执行窗的过渡段可自动衔接，按新实例时长续期。
+        // 仅在客户端没有继续上报时按本段结束时间兜底，避免固定一秒截断攻击。
+        int remaining = Math.Max(0, _catalog.DurationUs(member.Role, member.Guid) - Phase(member, tick));
+        int steps = (remaining + SendToleranceUs + WorldSettings.StepUs - 1) / WorldSettings.StepUs;
+        member.ExitDelayUs = 0;
+        member.ExitDeadline = tick + (ulong)steps;
+        _authority.AllowAttackExit(member.Role, _switchOutEvent, nowMs + steps * WorldSettings.StepUs / 1000,
+            member.HideOnExit);
+    }
+
     private bool TryStartExit(Member member, ulong tick, long nowMs)
     {
         if (member.PlayingExit || !TryStartSwitchAction(member, _switchOutEvent, tick, nowMs)) return false;
+        MarkExitPlaying(member, tick);
+        return true;
+    }
+
+    private void MarkExitPlaying(Member member, ulong tick)
+    {
+        member.PendingAttackExit = false;
         member.PlayingExit = true;
         int remaining = _catalog.DurationUs(member.Role, member.Guid) - member.EntryUs;
         ulong finish = tick + (ulong)((Math.Max(0, remaining) + WorldSettings.StepUs - 1) / WorldSettings.StepUs);
         member.ExitDeadline = Math.Min(member.ExitDeadline, finish);
-        return true;
     }
 
     private void ResetAction(Member member, ulong tick, long nowMs)
@@ -326,6 +501,8 @@ internal sealed class WorldPartyActor
 
     private void Retire(Member member, ulong tick, long nowMs)
     {
+        member.PendingAttackExit = false;
+        member.HideOnExit = false;
         member.ExitDeadline = 0;
         member.PlayingExit = false;
         member.PendingLaunchReaction = "";
@@ -333,6 +510,14 @@ internal sealed class WorldPartyActor
         member.Visible = false;
         ResetAction(member, tick, nowMs);
         _authority.FinishExit(member.Role, _switchOutEvent);
+    }
+
+    private void CapturePathOrigin(Member member, string clip)
+    {
+        if (member.PathOrigins.ContainsKey(clip)) return;
+        long? target = _target != null && _target.Distance(member.X, member.Z, member.TargetLocked).HasValue
+            ? _target.Describe().EntityId : null;
+        member.PathOrigins.Add(clip, (new Vector2(member.X, member.Z), target));
     }
 
     private void BeginAction(Member member, string action, int entryUs, ulong tick)
@@ -347,12 +532,17 @@ internal sealed class WorldPartyActor
         member.Instance++;
         member.EntryUs = entryUs;
         member.StartedTick = tick;
+        member.StartDelayUs = member.DelayUs;
         member.SkippedUs = 0;
         member.CurrentPhase = entryUs;
         member.ClipYaw.Clear();
         member.HitRounds.Clear();
         member.NextHit = 0;
-        var samples = _catalog.Action(member.Guid).Hits.Samples;
+        member.PathOrigins.Clear();
+        var timeline = _catalog.Action(member.Guid).Hits;
+        foreach (var (clip, start) in timeline.PathStarts)
+            if (start == entryUs) CapturePathOrigin(member, clip);
+        var samples = timeline.Samples;
         while (member.NextHit < samples.Count && samples[member.NextHit].Time < entryUs) member.NextHit++;
     }
 
@@ -381,6 +571,15 @@ internal sealed class WorldPartyActor
         var state = Active;
         state.Threat = offer;
         ParryTrace?.Invoke($"warning-open enemy={offer.SourceEntityId}/{offer.SourceInstance} clip={offer.ClipId} impact={offer.ImpactTick} expires={offer.ExpiresTick} signal={offer.Signal} active={ActiveRole}");
+        ResourcesChanged?.Invoke(state);
+    }
+
+    internal void RetimeThreat(long entity, ulong instance, string clip, ulong impact, ulong expires)
+    {
+        var update = _threats.Retime(entity, instance, clip, impact, expires);
+        if (update == null) return;
+        var state = Active;
+        state.Threat = update;
         ResourcesChanged?.Invoke(state);
     }
 
@@ -455,13 +654,14 @@ internal sealed class WorldPartyActor
         foreach (var m in _members.Values)
         {
             if (!m.Visible) continue;
-            if (m.ExitDeadline != 0 && tick >= m.ExitDeadline)
+            bool readyToExit = m.ExitDeadline != 0 && (!m.PendingAttackExit || InSwitchWindow(m, tick, "SwitchExecute"));
+            if (m.ExitDeadline != 0 && (tick >= m.ExitDeadline || (m.HideOnExit && readyToExit)))
             {
                 Retire(m, tick, nowMs);
                 ActionChanged?.Invoke(Describe(m, _lastIntent));
                 continue;
             }
-            if (m.ExitDeadline != 0 && TryStartExit(m, tick, nowMs))
+            if (readyToExit && TryStartExit(m, tick, nowMs))
                 ActionChanged?.Invoke(Describe(m, _lastIntent));
             int previous = m.CurrentPhase;
             m.CurrentPhase = Phase(m, tick);
@@ -492,6 +692,18 @@ internal sealed class WorldPartyActor
         if (TryResolveParry(role, attackerEntity, attackerInstance, tick, nowMs)) return PartyHitOutcome.Parried;
         var definition = _catalog.Definition(role).Data;
         var defense = PartyDefense.At(_catalog, definition, _catalog.Action(member.Guid), Phase(member, tick));
+        // 立即命中和延迟结算都走这里。一次动作只广播一次，后续命中仍由无敌区间拦截。
+        if (defense.Interception == PartyHitOutcome.PerfectEvade && role == ActiveRole &&
+            member.LastPerfectEvade != member.Instance)
+        {
+            member.LastPerfectEvade = member.Instance;
+            _authority.ConfirmPerfectEvade(role, WorldTimeMs(tick));
+            ActionChanged?.Invoke(new WorldPartyActionState
+            {
+                EntityId = _entity, Role = role, ActiveRole = ActiveRole, Instance = member.Instance,
+                Tick = tick, PerfectEvade = true
+            });
+        }
         if (defense.Interception != PartyHitOutcome.Hit) return defense.Interception;
         int reaction = 0;
         foreach (var entry in hitEffect.Items("effects"))
@@ -564,6 +776,7 @@ internal sealed class WorldPartyActor
         BeginAction(member, follow, entryUs, tick);
         ActionChanged?.Invoke(Describe(member, _lastIntent));
         Parried?.Invoke(attackerEntity, entry.Number("HitEffectId"));
+        StopOnContact(role, HitStopSpec.From(entry.Real("HitStopDuration"), entry.Real("HitStopScale")));
         return true;
     }
 
@@ -572,6 +785,9 @@ internal sealed class WorldPartyActor
         if (_target == null) return;
         var action = _catalog.Action(m.Guid);
         var samples = action.Hits.Samples;
+        foreach (var (clip, start) in action.Hits.PathStarts)
+            if (start >= m.EntryUs && start <= phase && IsPoseFresh(m, tick))
+                CapturePathOrigin(m, clip);
         bool changed = false;
         if (m.NextHit >= samples.Count || samples[m.NextHit].Time > phase) return;
         // 在世界线程顺序消费命中 Tick 可见的最后一份记录，晚到样本只影响后续 Tick。
@@ -580,22 +796,42 @@ internal sealed class WorldPartyActor
         {
             var hit = samples[m.NextHit++];
             var target = _target.Describe();
-            if (hit.Hit == 0)
+            if (hit.StartsRound)
             {
-                if (!IsPoseFresh(m, tick)) continue;
+                if (!hit.AllowEnemy || !IsPoseFresh(m, tick)) continue;
                 m.ClipYaw.TryAdd(hit.Clip, pose.Yaw);
-                if (hit.Limit > 0 && m.HitRounds.Count(r => r.Clip == hit.Clip) >= hit.Limit ||
-                    !_target.Overlaps(pose.X, pose.Z, pose.Yaw, m.ClipYaw[hit.Clip], hit)) continue;
+                if (hit.Limit > 0 && m.HitRounds.Count(r => r.Clip == hit.Clip && r.Round == hit.Round) >= hit.Limit) continue;
+                if (hit.Scope.Field("shape").Number("shapeType") == PartyHitTimeline.TravelPath)
+                {
+                    if (!m.PathOrigins.TryGetValue(hit.Clip, out var origin) ||
+                        !PartyCombatTarget.Crossed(target, origin.Position, new(pose.X, pose.Z), hit, origin.Target == target.EntityId)) continue;
+                }
+                else if (!_target.Overlaps(pose.X, pose.Z, pose.Yaw, m.ClipYaw[hit.Clip], hit)) continue;
                 m.HitRounds.Add((hit.Clip, hit.Round, target.EntityId));
             }
             else if (!m.HitRounds.Contains((hit.Clip, hit.Round, target.EntityId))) continue;
+            if (hit.DetectionOnly || hit.EffectId == 0) continue;
             var direction = PartyDefense.TowardsHitSource(pose.X, pose.Z, pose.Yaw, m.ClipYaw[hit.Clip], target.X, target.Z, hit);
-            _target.Apply(_entity, m.Role, m.Instance, action.Data.Number("id"), hit, tick,
-                Math.Clamp(WorldSettings.StepUs - phase + hit.Time, 0, WorldSettings.StepUs), _authority, direction);
+            int offset = Math.Clamp(WorldSettings.StepUs - phase + hit.Time, 0, WorldSettings.StepUs);
+            if (Chains != null)
+            {
+                Chains.Queue(this, m.Role, m.Instance, m.Guid, hit, offset, direction);
+                continue;
+            }
+            ApplyStrike(m.Role, m.Instance, action.Data.Number("id"), hit, tick, offset, direction);
             changed = true;
         }
-        if (changed) ResourcesChanged?.Invoke(Describe(m, _lastIntent));
+        if (changed) PublishResources(m.Role);
     }
+
+    internal void ApplyStrike(int role, ulong instance, int action, PartyHitTimeline.Sample hit,
+        ulong tick, int offset, Vector2 direction)
+    {
+        if (_target!.Apply(_entity, role, instance, action, hit, tick, offset, _authority, direction))
+            StopOnContact(role, hit.Stop);
+    }
+
+    internal void PublishResources(int role) => ResourcesChanged?.Invoke(Describe(_members[role], _lastIntent));
 
     // 连接归属由 WorldHost 决定。序号和代次属于位姿流，播放实例和时间轴相位独立。
     public void ApplyPose(WorldPartyPoseSample sample, ulong tick)
@@ -621,6 +857,37 @@ internal sealed class WorldPartyActor
         member.LastPose = sample.Sequence;
         (member.X, member.Z, member.Yaw) = (sample.X, sample.Z, sample.Yaw % 360);
         RecordPose(member, tick);
+    }
+
+    // 连携以目标为圆心，从原前台所在侧交替向两边找空位。普通切人与招架不走此策略。
+    // 连携使用开窗绑定的目标，快速支援使用当前战斗目标。两者都由世界一次选定落点及朝向。
+    private bool TryTargetSide(Member outgoing, Member incoming, WorldCombatTarget target,
+        IEnumerable<WorldPartyActor> parties, out (float X, float Z, float Yaw) spot)
+    {
+        spot = default;
+        var bounds = _catalog.Bounds;
+        var config = _catalog.Data.Field("assistEntry");
+        float Radius(Member m) => (float)_catalog.Definition(m.Role).Data.Real("characterRadius", .5);
+        float radius = Radius(incoming);
+        double gap = radius + config.Real("clearance");
+        double distance = Math.Max(config.Real("radius"), target.Radius + gap);
+        float dx = target.X - outgoing.X, dz = target.Z - outgoing.Z;
+        double heading = dx * dx + dz * dz < .0001f ? outgoing.Yaw * Math.PI / 180 : Math.Atan2(dx, dz);
+        var others = parties.SelectMany(p => p._members.Values).Where(m => m.Visible && m != incoming).ToArray();
+        foreach (var candidate in config.Items("angles"))
+        {
+            double angle = candidate.GetDouble() * Math.PI / 180;
+            if (Math.Abs(distance * Math.Sin(angle)) < gap) continue;
+            // 朝向目标时正角为右侧。跳过原射线及过窄的横向偏移。
+            var (sin, cos) = Math.SinCos(heading - angle);
+            float x = target.X - (float)(distance * sin), z = target.Z - (float)(distance * cos);
+            if (x < bounds.MinX + radius || x > bounds.MaxX - radius ||
+                z < bounds.MinZ + radius || z > bounds.MaxZ - radius) continue;
+            if (others.Any(m => double.Hypot(x - m.X, z - m.Z) < gap + Radius(m))) continue;
+            spot = (x, z, MathF.Atan2(target.X - x, target.Z - z) * (180f / MathF.PI));
+            return true;
+        }
+        return false;
     }
 
     private (float X, float Z) SwitchPlacement(Member outgoing, Member incoming)
@@ -663,7 +930,8 @@ internal sealed class WorldPartyActor
 
     private int Phase(Member member, ulong tick)
     {
-        long t = (long)(tick - member.StartedTick) * WorldSettings.StepUs + member.EntryUs + member.SkippedUs;
+        long t = (long)(tick - member.StartedTick) * WorldSettings.StepUs + member.EntryUs + member.SkippedUs
+            - (member.DelayUs - member.StartDelayUs);
         int d = _catalog.DurationUs(member.Role, member.Guid);
         return d > 0 && _catalog.Loop(member.Role, member.Guid) ? (int)(t % d) : (int)Math.Min(t, d);
     }
@@ -671,16 +939,17 @@ internal sealed class WorldPartyActor
     private WorldPose Pose(Member member) => new() { EntityId = _entity, X = member.X, Z = member.Z,
         YawDegrees = member.Yaw, PartyInstance = member.Instance, PartyRole = member.Role,
         LastProcessedInput = member.LastPose, PartyPhaseUs = member.CurrentPhase,
-        PlacementGeneration = member.Placement.Generation, PartySkippedUs = member.SkippedUs };
+        PlacementGeneration = member.Placement.Generation, PartySkippedUs = member.SkippedUs, PartyDelayUs = member.DelayUs };
 
     private WorldPartyActionState Describe(Member m, uint seq = 0, bool rejected = false)
     {
         var state = new WorldPartyActionState
         {
             EntityId = _entity, Role = m.Role, ActionGuid = m.Guid, Instance = m.Instance,
-            Tick = m.StartedTick, EntryUs = m.EntryUs, ActiveRole = ActiveRole, Visible = m.Visible,
+            Tick = m.StartedTick, ActionStartDelayUs = m.StartDelayUs, EntryUs = m.EntryUs, ActiveRole = ActiveRole, Visible = m.Visible,
             Sequence = seq, Rejected = rejected, Pose = Pose(m), Placement = m.Placement, SkippedUs = m.SkippedUs,
             ExitPlaying = m.PlayingExit,
+            SwitchOutcome = m.HideOnExit ? PartySwitchOutcome.ChainAttack : PartySwitchOutcome.None,
             QuickAidUntilTick = QuickAidUntil(m)
         };
         _authority.WriteEvadeState(m.Role, state);

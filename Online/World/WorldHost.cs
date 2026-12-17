@@ -36,6 +36,7 @@ internal sealed class WorldHost : BackgroundService
         _world.EnemyAction += state => Broadcast(MessageId.WorldPartyActionState, state, KcpChannel.Reliable);
         _world.CombatHit += BroadcastHit;
         _world.PartyHit += BroadcastHit;
+        _world.ChainChanged += NotifyChainOwner;
         _transport = new LoopbackKcpServer(OnConnected, OnData, OnDisconnected,
             (peer, error, _) => logger.LogDebug("KCP 连接状态。Peer={Peer} Error={Error}", peer, error),
             new KcpConfig(DualMode: false, Mtu: WorldSettings.Mtu, Interval: 10, FastResend: 2));
@@ -118,6 +119,9 @@ internal sealed class WorldHost : BackgroundService
                 if (!_sessions.IsActive(actor.Admission)) return;
                 switch ((MessageId)id)
                 {
+                    case MessageId.WorldChainChoice when channel == KcpChannel.Reliable:
+                        HandleChainChoice(peer, actor.EntityId, WorldChainChoice.Parser.ParseFrom(payload));
+                        break;
                     case MessageId.WorldPartyInput when channel == KcpChannel.Reliable:
                         party.Input(WorldPartyInput.Parser.ParseFrom(payload), _clock.ElapsedMilliseconds, _world.Tick);
                         break;
@@ -236,6 +240,8 @@ internal sealed class WorldHost : BackgroundService
             if (_traceParry)
                 actor.Party.ParryTrace = detail => _logger.LogInformation("[ParryTrace] Entity={Entity} {Detail}", actor.EntityId, detail);
             if (_logger.IsEnabled(LogLevel.Trace))
+                actor.Party.InheritedRouteRejected = detail =>
+                    _logger.LogWarning("Inherited route rejected. Entity={Entity} {Detail}", actor.EntityId, detail);
                 actor.Party.PoseTrace = detail => _logger.LogTrace("Party displacement rejected. {Detail}", detail);
         }
         if (actor.Action != null)
@@ -250,12 +256,58 @@ internal sealed class WorldHost : BackgroundService
             Code = OnlineCode.Ok, EntityId = actor.EntityId, Tick = _world.Tick, CombatTarget = _world.DescribeCombatTarget()
         };
         if (actor.Party != null) reply.PartyRoles.AddRange(actor.Party.Roles);
+        if (_world.ChainWindow is { } window)
+            reply.Chain = OwnerMessage(actor.EntityId, window, ChainOutcome.Opened, 0);
         reply.Actors.AddRange(_world.Actors.Select(pair => _world.Describe(pair.Value)));
         reply.Actors.AddRange(_world.DescribeEnemies());
         Send(peer, MessageId.JoinWorld, request, reply);
 
         Broadcast(MessageId.WorldActorJoined, _world.Describe(actor), KcpChannel.Reliable, skipPeer: peer);
         _logger.LogInformation("玩家进入地图。Player={Player} Entity={Entity}", admission.PlayerId, actor.EntityId);
+    }
+
+    internal static WorldChainState? OwnerMessage(long entity, PartyChainWindow window, ChainOutcome outcome, int role)
+    {
+        if (entity != window.OwnerEntity) return null;
+        var state = new WorldChainState
+        {
+            WindowId = window.Id, EnemyEntity = window.EnemyEntity, OwnerEntity = window.OwnerEntity,
+            StartTick = window.StartTick, DeadlineTick = window.DeadlineTick, SelectedRole = role,
+            Status = outcome switch
+            {
+                ChainOutcome.Opened => ChainStatus.Opened,
+                ChainOutcome.Selected => ChainStatus.Selected,
+                ChainOutcome.Declined => ChainStatus.Declined,
+                ChainOutcome.Expired => ChainStatus.Expired,
+                _ => ChainStatus.Rejected
+            }
+        };
+        if (outcome == ChainOutcome.Opened) state.Candidates.AddRange(window.Candidates);
+        return state;
+    }
+
+    private void NotifyChainOwner(PartyChainWindow window, ChainOutcome outcome, int role)
+    {
+        foreach (var (peer, actor) in _world.Actors)
+        {
+            var message = OwnerMessage(actor.EntityId, window, outcome, role);
+            if (message == null || !_sessions.IsActive(actor.Admission)) continue;
+            Send(peer, MessageId.WorldChainState, 0, message);
+            break;
+        }
+    }
+
+    private void HandleChainChoice(int peer, long entity, WorldChainChoice choice)
+    {
+        // 未设置 decision、显式 false 和非法角色均拒绝，不能隐式放弃。
+        bool select = choice.DecisionCase == WorldChainChoice.DecisionOneofCase.Role && choice.Role > 0;
+        if ((select || choice.Decline) && _world.ChooseChain(peer, choice.WindowId, choice.EnemyEntity,
+                select ? choice.Role : null, _clock.ElapsedMilliseconds) != ChainOutcome.Rejected) return;
+        Send(peer, MessageId.WorldChainState, 0, new WorldChainState
+        {
+            WindowId = choice.WindowId, EnemyEntity = choice.EnemyEntity,
+            OwnerEntity = entity, Status = ChainStatus.Rejected
+        });
     }
 
     private void BroadcastHit(WorldCombatHit hit)

@@ -29,7 +29,13 @@ internal sealed class PartySkillResources
         {
             var data = catalog.Definition(role).Data;
             var energy = data.GetProperty("energyStats");
-            var stats = PartyRoleStats.AtLevel(data.GetProperty("baseStats"), levels[role]);
+            var stats = PartyRoleStats.AtLevel(data.GetProperty("baseStats"), levels[role]) with
+            {
+                AnomalyMastery = data.Real("anomalyMastery", 100),
+                AnomalyProficiency = data.Real("anomalyProficiency", 100)
+            };
+            if (stats.AnomalyMastery < 0 || stats.AnomalyProficiency < 0)
+                throw new InvalidDataException("异常掌控和精通不能为负数。");
             var state = new Member(stats) { Regen = energy.Real("energy_regen_sec"), DecibelRate = energy.Real("decibel_gen_rate") };
             double hp = stats.MaxHp;
             state.Values[10] = new(hp, 0, hp);

@@ -12,6 +12,20 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
     private readonly PartyCombatTarget? _partyTarget = PartyCombatTarget.Create(partyCatalog);
     private long _nextEntityId;
     private WorldEnemy? _enemy;
+    private WorldChainAttack? _chains;
+    private long? _disconnectedChainPlayer;
+    internal PartyChainWindow? ChainWindow => _chains?.Window;
+    internal long EnemyStunRemainingUs => _enemy?.StunRemainingUs ?? 0;
+    internal event Action<PartyChainWindow, ChainOutcome, int>? ChainChanged;
+
+    // 网络层只能传入当前连接，不接受报文声明的所有者、角色动作 GUID 或世界时间。
+    internal ChainOutcome ChooseChain(int peer, ulong id, long target, int? role, long nowMs)
+    {
+        if (_chains == null || FindActor(peer)?.Party is not { } party) return ChainOutcome.Rejected;
+        return _chains.Choose(party, id, target, role, Tick, nowMs,
+            _actors.Values.Select(actor => actor.Party!).Where(p => p != null));
+    }
+
     private IPartyCombatTarget? PartyTarget => _enemy ?? (IPartyCombatTarget?)_partyTarget;
     public event Action<WorldActorInfo>? EnemyJoined;
     public event Action<long>? EnemyLeft;
@@ -20,7 +34,17 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
     private void PrepareEnemy()
     {
         if (_enemy != null || partyCatalog == null || partyCatalog.Enemy.ValueKind != System.Text.Json.JsonValueKind.Object) return;
-        _enemy = new WorldEnemy(partyCatalog, () => ++_nextEntityId);
+        _enemy = new WorldEnemy(partyCatalog, () => ++_nextEntityId, Tick);
+        if (partyCatalog.HasChainActions)
+        {
+            _chains = new WorldChainAttack(partyCatalog, _enemy);
+            _chains.Changed += (window, outcome, role) =>
+            {
+                _disconnectedChainPlayer = null;
+                _enemy.UpdateChainClock(ChainWindow, window.EnemyEntity);
+                ChainChanged?.Invoke(window, outcome, role);
+            };
+        }
         _enemy.Spawned += info => EnemyJoined?.Invoke(info);
         _enemy.Removed += id => EnemyLeft?.Invoke(id);
         _enemy.Changed += state => EnemyAction?.Invoke(state);
@@ -76,7 +100,12 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
             X = spawnX,
             Party = partyCatalog == null ? null : new WorldPartyActor(id, admission.CharacterDefinitionId,
                 admission.PartyLevels ?? throw new InvalidOperationException("队伍入场缺少角色等级。"),
-                partyCatalog, Tick, spawnX, PartyTarget, playerMaxSpeed),
+                partyCatalog, Tick, spawnX, PartyTarget, playerMaxSpeed)
+            {
+                Chains = _chains,
+                // 延迟枚举，快速支援提交时读取在场队员，包含后来加入的队伍。
+                Parties = _actors.Values.Select(a => a.Party).OfType<WorldPartyActor>()
+            },
             Action = role == null ? null : new WorldActionActor(role, new WorldActionPose(spawnX, 0, 0), Tick, _combat)
         };
         if (_combat != null && actor.Action is { } action)
@@ -84,6 +113,11 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
         if (_enemy != null && actor.Party is { } party)
             party.Parried += (source, effect) => _enemy.Counter(source, effect, party);
         _actors.Add(peer, actor);
+        if (_disconnectedChainPlayer == admission.PlayerId && actor.Party != null)
+        {
+            _chains?.Rejoin(actor.Party, Tick);
+            if (ChainWindow?.OwnerEntity == actor.EntityId) _disconnectedChainPlayer = null;
+        }
         return actor;
     }
 
@@ -94,6 +128,15 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
     {
         if (!_actors.Remove(peer, out actor)) return false;
         if (actor.Party != null) _enemy?.Forget(actor.Party);
+        if (ChainWindow?.OwnerEntity == actor.EntityId)
+            _disconnectedChainPlayer = actor.Admission.PlayerId;
+        // 最后一人离场即结束本轮战斗。下轮首次进入时统一走 PrepareEnemy 和正常出生流程。
+        if (_actors.Count == 0)
+        {
+            _disconnectedChainPlayer = null;
+            _chains = null;
+            _enemy = null;
+        }
         return true;
     }
 
@@ -163,8 +206,12 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
         Tick++;
         // 敌人预警、受击快照和后续动作使用同一资源时点。
         foreach (var actor in _actors.Values) actor.Party?.AdvanceResources(Tick);
+        // 截止 tick 先结算最后一段慢放，随后关闭窗口。与怪物共享同一世界时段。
+        foreach (var actor in _actors.Values)
+            actor.Party?.AdvanceActionClocks(ChainWindow, Tick);
         if (_enemy != null && _actors.Count > 0)
-            _enemy.Step(Tick, nowMs, _actors.Values.Select(a => a.Party!).ToArray());
+            _enemy.Step(Tick, nowMs, _actors.Values.Select(a => a.Party!).ToArray(), ChainWindow);
+        _chains?.Expire(Tick);
         foreach (var actor in _actors.Values)
         {
             if (actor.Party != null)
@@ -191,6 +238,7 @@ internal sealed class WorldSimulation(WorldMapCatalog? actionCatalog = null, Par
             actor.Z = Math.Clamp(actor.Z + actor.MoveZ * StepDistance, -edge, edge);
             actor.Yaw = MathF.Atan2(actor.MoveX, actor.MoveZ) * (180f / MathF.PI);
         }
+        _chains?.Settle(Tick);
     }
 
     public WorldSnapshot Snapshot()

@@ -96,7 +96,7 @@ internal sealed class PartyActionAuthority
     }
 
     internal void ObserveInput(int role, string guid, uint phase, bool pressed, float x, float y, ulong instance, long nowMs,
-        uint sequence = 0, int? sampledUs = null, string? sourceGuid = null, long? worldTimeMs = null)
+        uint sequence = 0, int? sampledUs = null, string? sourceGuid = null, long? worldTimeMs = null, int? counterAgeMs = null)
     {
         var symbol = _catalog.Symbol(guid);
         if (role != ActiveRole || phase > BaselinePhase || symbol.Text("type") != "InputDefinition") return;
@@ -104,6 +104,17 @@ internal sealed class PartyActionAuthority
         var edge = facts.Observe(guid, phase, pressed, new Vector2(x,y), instance, nowMs,
             symbol.Text("name") == "Move", symbol.Number("valueKind") == 0, sequence, sampledUs);
         if (edge == null) return;
+        // 成功事实只来自当前动作的服务端裁决。输入资格与执行复核共用按下时的年龄。
+        if (facts.PerfectEvadeAt is long success && phase == 0 && symbol.Text("name") == "LightAttack")
+        {
+            long age = (worldTimeMs ?? nowMs) - success;
+            if (age >= 0 && counterAgeMs != -1)
+            {
+                // 限制快照与传输延迟的补偿范围，不能通过上报旧年龄无限续窗。
+                edge.CounterAgeMs = counterAgeMs is >= 0 && Math.Abs(age - counterAgeMs.Value) <= 100
+                    ? counterAgeMs.Value : age;
+            }
+        }
         // 冷却中的按下不留作到期后的预输入。仍保留物理按键状态供长按路由使用。
         if (phase == 0 && symbol.Text("name") == "Evade" && !_evades[role].Available(worldTimeMs ?? nowMs))
         {
@@ -118,7 +129,7 @@ internal sealed class PartyActionAuthority
         {
             var trigger = route.Field("trigger");
             if (trigger.Text("type") != "IntentCommandTrigger" || trigger.Text("RequiredInput") != guid ||
-                trigger.Number("RequiredPhase") != phase || !PassesConditions(route, trigger, facts, nowMs)) continue;
+                trigger.Number("RequiredPhase") != phase || !PassesConditions(route, trigger, facts, nowMs, edge.CounterAgeMs)) continue;
             var window = trigger.Field("RequiredWindow");
             if (!source.Windows.Any(w => w.Field("data").Field("routewindow").Text("type") == window.Text("type") &&
                 w.Field("data").Field("routewindow").Text("Tag") == window.Text("Tag") &&
@@ -142,6 +153,8 @@ internal sealed class PartyActionAuthority
         _members[role].TargetDistance = distance;
         _members[role].TargetPositionFresh = fresh;
     }
+    internal void ConfirmPerfectEvade(int role, long now) => _members[role].PerfectEvadeAt = now;
+
     internal void SetParryWeight(int role, int weight) => _members[role].ParryWeight = weight;
     internal void AdvanceResources(ulong ticks) => _resources.Advance(ticks);
     internal bool IsAlive(int role) => _resources.IsAlive(role);
@@ -192,6 +205,8 @@ internal sealed class PartyActionAuthority
         var source = _catalog.Action(sourceGuid);
         var target = request.TargetGuid;
         int phase = request.SourcePhaseUs;
+        // 连携入口只接受世界线程验证通过的窗口选择，普通客户端路由不能直达。
+        if (target.Length != 0 && target == _catalog.Definition(role).Data.Text("chainAttackActionGuid")) return false;
         if (request.Trigger == "return-root") return false;
         if (request.Trigger == "complete")
         {
@@ -221,7 +236,7 @@ internal sealed class PartyActionAuthority
                 var trigger = route.Field("trigger");
                 bool tracedRoute = trace != null && RouteKey(route) == request.RouteKey;
                 if (tracedRoute) requestedRouteStatus = "trigger";
-                if (!TriggerMatches(role, trigger, request, facts, nowMs)) continue;
+                if (!TriggerMatches(role, trigger, request, facts, nowMs, decisionTime, source.Loop)) continue;
                 var matching = inputEvent ? facts.Edges(request.Trigger[6..],request.Phase,request.SourceInstance) : [];
                 if (tracedRoute) requestedRouteStatus = "no-matching-input-or-window";
                 bool window = false;
@@ -243,7 +258,7 @@ internal sealed class PartyActionAuthority
                 else window = MatchesWindow(source, trigger, phase, null, nowMs);
                 if (!window) continue;
                 if (tracedRoute) requestedRouteStatus = "conditions";
-                if (!PassesConditions(route, trigger, facts, decisionTime)) continue;
+                if (!PassesConditions(route, trigger, facts, decisionTime, edge?.CounterAgeMs ?? -1)) continue;
                 if (tracedRoute) requestedRouteStatus = "targets-unavailable";
                 var targets = Targets(role, request.SourceInstance, route).ToArray();
                 if (targets.Length == 0) continue;
@@ -323,6 +338,19 @@ internal sealed class PartyActionAuthority
         return false;
     }
 
+    // 合轴允许后台攻击自动续段，只有普通切人才授予切出事件。
+    internal void AllowAttackExit(int role, string switchOut, long expiresAt, bool hideOnExit)
+    {
+        _members[role].PendingExit = true;
+        if (!hideOnExit) GrantEvent(role, switchOut, expiresAt);
+    }
+
+    internal void ExtendAttackExit(int role, string switchOut, long delayMs)
+    {
+        var key = (role, "event:" + switchOut);
+        if (_grants.TryGetValue(key, out long expires)) _grants[key] = expires + delayMs;
+    }
+
     internal void FinishExit(int role, string switchOut)
     {
         _members[role].PendingExit = false;
@@ -341,6 +369,7 @@ internal sealed class PartyActionAuthority
     {
         var facts = _members[role];
         _skip.Remove(role);
+        facts.PerfectEvadeAt = null;
         facts.Previous = source;
         facts.StartedAt = now;
         foreach (var key in _uses.Keys.Where(k => k.Role == role).ToArray()) _uses.Remove(key);
@@ -356,11 +385,11 @@ internal sealed class PartyActionAuthority
             _ => throw new InvalidDataException("无效的路由继承方式。") };
     }
 
-    private static bool PassesConditions(JsonElement route, JsonElement trigger, PartyActionInputFacts facts, long now) =>
+    private static bool PassesConditions(JsonElement route, JsonElement trigger, PartyActionInputFacts facts, long now, long counterAgeMs = -1) =>
         PartyRouteConditions.AllOrAny(trigger.Items("InputConditions"), trigger.Number("ConditionCombine"),
-            c => PartyRouteConditions.Evaluate(c, facts, now), true) &&
+            c => PartyRouteConditions.Evaluate(c, facts, now, counterAgeMs), true) &&
         PartyRouteConditions.AllOrAny(route.Items("conditions"), route.Number("combination"),
-            c => PartyRouteConditions.Evaluate(c, facts, now), true);
+            c => PartyRouteConditions.Evaluate(c, facts, now, counterAgeMs), true);
 
     private bool CanCommit(int role, JsonElement route, string action) =>
         route.Items("commits").All(c => c.Text("type") == "SkillCostOperation" &&
@@ -380,7 +409,8 @@ internal sealed class PartyActionAuthority
         }
     }
 
-    private bool TriggerMatches(int role, JsonElement trigger, WorldPartyActionIntent request, PartyActionInputFacts facts, long now)
+    private bool TriggerMatches(int role, JsonElement trigger, WorldPartyActionIntent request,
+        PartyActionInputFacts facts, long now, long decisionTime, bool loop)
     {
         switch (trigger.Text("type"))
         {
@@ -395,7 +425,8 @@ internal sealed class PartyActionAuthority
                 string evt = trigger.Text("EventType");
                 if (request.Trigger != "event:"+evt) return false;
                 if (HasGrant(role,request,now)) return true;
-                return facts.MatchesRelease(_catalog.Symbol(evt).Text("name"), now);
+                return role == ActiveRole && facts.MatchesRelease(_catalog.Symbol(evt).Text("name"),
+                    decisionTime, loop ? request.SourceInstance : null);
             default: return false;
         }
     }
@@ -472,16 +503,34 @@ internal sealed class PartyActionAuthority
         return true;
     }
 
-    private void SwitchMember(int role, int incoming, PartySwitchDefense? defense, long now, bool quickAid)
+    internal void ClearChainInput()
+    {
+        _members[ActiveRole].ClearInput();
+        _skip.Remove(ActiveRole);
+    }
+
+    internal bool TryCommitChain(int incoming, string source, string action, long now)
+    {
+        if (incoming == ActiveRole || !_members.ContainsKey(incoming) || !IsAlive(ActiveRole) || !IsAlive(incoming) ||
+            action.Length == 0 || action != _catalog.Definition(incoming).Data.Text("chainAttackActionGuid") ||
+            !CanUseSkill(incoming, action)) return false;
+
+        _resources.Commit(incoming, _catalog.Action(action).Data.Number("id"));
+        SwitchMember(ActiveRole, incoming, null, now, directEntry: true);
+        RecordActionStart(incoming, source, action, now);
+        return true;
+    }
+
+    private void SwitchMember(int role, int incoming, PartySwitchDefense? defense, long now, bool directEntry)
     {
         LastSwitchDefense = defense;
-        _members[role].PendingExit = defense == null && !quickAid;
+        _members[role].PendingExit = defense == null && !directEntry;
         _members[role].ClearInput();
         _members[incoming].PendingExit = false;
         _members[incoming].ClearInput();
         _lastSwitch = now;
         ActiveRole = incoming;
-        if (quickAid) return;
+        if (directEntry) return;
         foreach (var symbol in _catalog.Data.Items("symbols"))
         {
             var name = symbol.Text("name");

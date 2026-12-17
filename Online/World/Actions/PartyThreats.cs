@@ -11,6 +11,9 @@ internal sealed record PartySwitchDefense(string Signal, int Weight, int EntryUs
 internal sealed class PartyThreats
 {
     private const ulong ReceiveGraceTicks = 3;
+    // SwitchPressTick 来自插值画面，已落后世界时钟两帧（OnlinePartyThreats.RenderDelayUs）。
+    // 仅计算按键年龄时计入显示延迟，预警有效区间和伤害结算点保持不变。
+    private const ulong PresentationDelayTicks = 2;
 
     // 网络回调看到的是最后一个已推进的 Tick。最后可收包 Tick 结束后再正式结算。
     internal static ulong SettlementTick(ulong impactTick) => impactTick + ReceiveGraceTicks + 1;
@@ -29,6 +32,16 @@ internal sealed class PartyThreats
         copy.Signal = clip.Number("SignalType") == 0 && canPay(action) ? 0 : 1;
         _sources[copy.SourceEntityId] = new(copy,clip,tick);
         return copy;
+    }
+
+    // 已接刀的契约和预警持有同一份状态。延长命中时刻时保留最初开放时间与消耗资格。
+    internal WorldPartyThreat? Retime(long entity, ulong instance, string clip, ulong impact, ulong expires)
+    {
+        if (!_sources.TryGetValue(entity, out var source) || source.State.SourceInstance != instance ||
+            source.State.ClipId != clip || impact <= source.State.ImpactTick) return null;
+        source.State.ImpactTick = impact;
+        source.State.ExpiresTick = expires;
+        return source.State;
     }
 
     internal IEnumerable<WorldPartyThreat> Expired(ulong tick) =>
@@ -62,7 +75,7 @@ internal sealed class PartyThreats
                 s.State.ClipId != key.ClipId) continue;
             trace?.Invoke($"defense-candidate tick={tick} enemy={s.State.SourceEntityId}/{s.State.SourceInstance} clip={s.State.ClipId} impact={s.State.ImpactTick} expires={s.State.ExpiresTick} signal={s.State.Signal} pose={x:F2},{z:F2} origin={s.State.X:F2},{s.State.Z:F2}");
             if (pressedTick < s.OpenTick || pressedTick >= s.State.ExpiresTick ||
-                pressedTick > tick || tick - pressedTick > ReceiveGraceTicks + 1 ||
+                pressedTick > tick || tick - pressedTick > ReceiveGraceTicks + PresentationDelayTicks ||
                 tick >= SettlementTick(s.State.ImpactTick))
             {
                 trace?.Invoke($"defense-skipped reason=expired press={pressedTick} open={s.OpenTick}");

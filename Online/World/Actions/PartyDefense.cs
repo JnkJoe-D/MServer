@@ -18,10 +18,23 @@ internal readonly record struct PartyDefense(int Resilience, bool SuperArmor, Pa
         bool armor = stats.Items("immune_tags").Any(t => t.ValueKind == JsonValueKind.String && t.GetString() == "SuperArmor");
         int priority = -1;
         var outcome = PartyHitOutcome.Hit;
-        var active = stats.Items("initial_buffs").Select(b => b.GetInt32()).Concat(action.Data.Items("clips")
-            .Where(c => c.Text("type") == "BuffClip" && c.Number("startUs") <= phase && phase < c.Number("endUs") &&
-                c.Field("data").Number("lifetimeMode") == 0).Select(c => c.Field("data").Number("buffId")));
-        foreach (var id in active.Distinct())
+        // 初始条目来自底层角色表。动作片段引用完整配置，按开始顺序处理互斥组。
+        var active = stats.Items("initial_buffs").Select(b => b.GetInt32()).ToHashSet();
+        var groups = new Dictionary<int, int>();
+        foreach (var clip in action.Data.Items("clips")
+            .Where(c => c.Text("type") == "BuffClip" && c.Number("startUs") <= phase &&
+                c.Field("data").Number("lifetimeMode") == 0)
+            .OrderBy(c => c.Number("startUs")))
+        {
+            int id = clip.Field("data").Number("buffId");
+            var config = catalog.BuffConfigs[id];
+            if (config.Group > 0) groups[config.Group] = phase < clip.Number("endUs") ? config.Logic : 0;
+            else if (phase < clip.Number("endUs")) active.Add(config.Logic);
+        }
+        foreach (int logic in groups.Values) if (logic > 0) active.Add(logic);
+        // 判定片段不能单独延长无敌。兼容旧图单片段，重新发布后按两个区间交集结算。
+        bool invincible = active.Any(id => catalog.Buffs[id].Items("effects").Any(e => e.Number("effect_type") == 20));
+        foreach (var id in active)
         {
             var buff = catalog.Buffs[id];
             foreach (var effect in buff.Items("effects"))
@@ -30,6 +43,7 @@ internal readonly record struct PartyDefense(int Resilience, bool SuperArmor, Pa
                 if (kind == 0 && effect.Number("attr_id") == 290 && effect.Number("param_int1") == 0)
                     resilience += effect.Real("param_float1");
                 if (kind is not (10 or 20)) continue;
+                if (kind == 10 && !invincible && catalog.SeparateEvadeWindow) continue;
                 int order = effect.Number("param_int1");
                 if (order <= 0) order = kind == 10 ? 300 : 50;
                 if (order <= priority) continue;

@@ -16,6 +16,7 @@ internal sealed class PartyActionInputFacts
     internal sealed record Edge(string Definition, uint Phase, ulong Instance, long Time, uint Sequence, int? SampledUs)
     {
         internal HashSet<string>? EligibleRoutes;
+        internal long CounterAgeMs = -1;
     }
     private readonly Dictionary<string, Input> _inputs = new(StringComparer.Ordinal);
     private readonly List<Edge> _edges = new();
@@ -26,11 +27,13 @@ internal sealed class PartyActionInputFacts
     internal double? TargetDistance;
     internal bool TargetPositionFresh = true;
     internal int ParryWeight;
+    internal long? PerfectEvadeAt;
     internal string Previous = "";
     internal long StartedAt;
     internal float ShortMoveTime, Deceleration, ResidualDuration;
     internal long LastPhysicalRelease = long.MinValue, LastSmoothedRelease = long.MinValue;
     private bool _rawReleaseConsumed, _smoothReleaseConsumed;
+    private (ulong Instance, long Time)? _neutralMoveSample;
     internal bool TryGet(string guid, out Input? input) => _inputs.TryGetValue(guid, out input);
 
     internal Edge? Observe(string guid, uint phase, bool pressed, Vector2 value, ulong instance, long now,
@@ -45,8 +48,17 @@ internal sealed class PartyActionInputFacts
         }
         if (move)
         {
+            // 一次按住只使用本轮的移动边沿。松开再按不能让旧序号重新生效。
+            if (input.Pressed != pressed)
+                for (int i = _edges.Count - 1; i >= 0; --i)
+                    if (_edges[i].Definition == guid) _edges.RemoveAt(i);
             if (pressed)
+            {
                 LastPhysicalRelease = LastSmoothedRelease = long.MinValue;
+                _neutralMoveSample = null;
+            }
+            else if (phase == 4)
+                _neutralMoveSample = value.LengthSquared() <= .0001f ? (instance, now) : null;
             if (input.Pressed && !pressed && phase != PartyActionAuthority.BaselinePhase)
             {
                 LastPhysicalRelease = now;
@@ -57,6 +69,7 @@ internal sealed class PartyActionInputFacts
         }
         input.Pressed = pressed;
         input.Value = value;
+        if (move && !pressed && phase != 2) return null;
         if (phase <= 3)
         {
             if (_edges.Count >= 128) _edges.RemoveAt(0);
@@ -71,13 +84,16 @@ internal sealed class PartyActionInputFacts
         _edges.Where(e => e.Definition == guid && e.Phase == phase && e.Instance == instance).Reverse();
     internal void Consume(Edge? edge) { if (edge != null) _edges.Remove(edge); }
 
-    internal bool MatchesRelease(string name, long now)
+    internal bool MatchesRelease(string name, long now, ulong? loopInstance)
     {
-        if (Raw.LengthSquared() > .01f || LastPhysicalRelease == long.MinValue) return false;
-        if (name == "LostRawMove") return !_rawReleaseConsumed && now - LastPhysicalRelease <= 200;
+        // 仅允许循环自身的停步路由以当前物理采样恢复。基线不产生松键，非循环仍要求近期边沿。
+        bool neutral = _neutralMoveSample is { } sample && loopInstance == sample.Instance &&
+            now - sample.Time is >= 0 and <= 200;
+        if (Raw.LengthSquared() > .01f || (!neutral && LastPhysicalRelease == long.MinValue)) return false;
+        if (name == "LostRawMove") return !_rawReleaseConsumed && (neutral || now - LastPhysicalRelease <= 200);
         if (name != "LostMove" || _smoothReleaseConsumed) return false;
-        if (LastSmoothedRelease != long.MinValue) return now - LastSmoothedRelease <= 200;
-        // 客户端采集和可靠消息到达落在不同帧。只前视一个网络步长，且必须已经收到真实松键。
+        if (LastSmoothedRelease != long.MinValue) return neutral || now - LastSmoothedRelease <= 200;
+        // 客户端采集和可靠消息到达落在不同帧。只前视一个网络步长，且必须已有松键或本循环的中立采样。
         var velocity = _smoothVelocity;
         return Damp(Smoothed, default, ref velocity, Deceleration, WorldSettings.StepUs / 1_000_000f)
             .LengthSquared() <= .001f;
@@ -128,6 +144,8 @@ internal sealed class PartyActionInputFacts
 
     internal void ClearInput()
     {
+        _neutralMoveSample = null;
+        _rawReleaseConsumed = _smoothReleaseConsumed = false;
         _inputs.Clear();
         _edges.Clear();
         Raw = Smoothed = Residual = _smoothVelocity = _residualVelocity = default;
@@ -151,9 +169,9 @@ internal static class PartyRouteConditions
         return found ? combine == 0 : empty;
     }
 
-    internal static bool Evaluate(JsonElement condition, PartyActionInputFacts facts, long now)
+    internal static bool Evaluate(JsonElement condition, PartyActionInputFacts facts, long now, long counterAgeMs = -1)
     {
-        bool Child(JsonElement c) => Evaluate(c, facts, now);
+        bool Child(JsonElement c) => Evaluate(c, facts, now, counterAgeMs);
         switch (condition.Text("type"))
         {
             case "RouteModifierCheck":
@@ -193,6 +211,8 @@ internal static class PartyRouteConditions
                 int wanted = condition.Number("ThresholdCount");
                 return condition.Number("Operator") switch { 0 => count == wanted, 1 => count != wanted,
                     2 => count < wanted, 3 => count <= wanted, 4 => count > wanted, 5 => count >= wanted, _ => false };
+            case "PerfectEvadeCounterCondition":
+                return counterAgeMs >= 0 && counterAgeMs < condition.Real("Seconds") * 1000;
             case "ParryWeightCondition": return facts.ParryWeight == condition.Number("ExpectedWeight");
             case "SwitchOutPendingCondition": return facts.PendingExit;
             default: throw new InvalidDataException($"未发布的路由条件 {condition.Text("type")}。");

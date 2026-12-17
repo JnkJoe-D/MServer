@@ -17,10 +17,17 @@ internal sealed class PartyActionCatalog
     internal Arena Bounds { get; }
     internal JsonElement Enemy => Data.Field("enemy");
     internal string Sha256 { get; }
+    internal uint SchemaVersion { get; }
+    internal bool HasChainActions { get; }
+    internal ulong ChainWindowTicks { get; }
+    internal int ChainEnemyScalePermille { get; }
     internal JsonElement Data { get; }
     internal readonly Dictionary<int, JsonElement> Skills;
     internal readonly Dictionary<int, JsonElement> HitEffects;
+    internal readonly Dictionary<int, int> DamageElements = new();
+    internal readonly bool SeparateEvadeWindow;
     internal readonly Dictionary<int, JsonElement> Buffs;
+    internal readonly Dictionary<int, (int Logic, int Group)> BuffConfigs = [];
     internal sealed record Role(string Root, JsonElement Data, HashSet<string> Actions);
 
     internal sealed class ActionAsset
@@ -85,7 +92,8 @@ internal sealed class PartyActionCatalog
         Sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
         using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 96 });
         Data = document.RootElement.Clone();
-        if (Data.GetProperty("schemaVersion").GetInt32() != 3) throw new InvalidDataException("动作图版本不匹配。");
+        SchemaVersion = Data.GetProperty("schemaVersion").GetUInt32();
+        if (SchemaVersion is not (3 or 4)) throw new InvalidDataException("动作图版本不匹配。");
         if (Data.TryGetProperty("arena", out var arena))
         {
             Bounds = new((float)arena.Real("minX"), (float)arena.Real("minZ"),
@@ -99,30 +107,88 @@ internal sealed class PartyActionCatalog
             float old = WorldSettings.ArenaHalfSize;
             Bounds = new(-old, -old, old, old);
         }
+        int chainWindowUs = Data.Number("chainWindowUs", 2_400_000);
+        ChainEnemyScalePermille = Data.Number("chainEnemyScalePermille", 50);
+        if (chainWindowUs <= 0 || ChainEnemyScalePermille is < 1 or > 1000)
+            throw new InvalidDataException("连携窗口时长或怪物千分倍率无效。");
+        ChainWindowTicks = (ulong)(((long)chainWindowUs + WorldSettings.StepUs - 1) / WorldSettings.StepUs);
         Skills = Data.GetProperty("skills").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetInt32());
+        SeparateEvadeWindow = Data.Number("separateEvadeWindow") == 1;
         Buffs = Data.Items("buffs").ToDictionary(b => b.Number("id"));
+        if (Data.Field("buffConfigs").ValueKind == JsonValueKind.Array)
+        {
+            foreach (var config in Data.Items("buffConfigs"))
+            {
+                int id = config.Number("id"), logic = config.Number("logicBuffId");
+                if (id <= 0 || !Buffs.ContainsKey(logic) ||
+                    !BuffConfigs.TryAdd(id, (logic, config.Number("exclusiveGroup"))))
+                    throw new InvalidDataException($"完整 Buff {id} 重复或缺少逻辑定义 {logic}。");
+            }
+        }
+        else foreach (int id in Buffs.Keys) BuffConfigs.Add(id, (id, 0));
         HitEffects = Data.Items("hitEffects").ToDictionary(s => s.Number("id"));
         foreach (var group in HitEffects.Values)
-        foreach (var entry in group.Items("effects"))
-            if (entry.Number("TriggerPolicy") is (PartyHitTimeline.OncePerAction or PartyHitTimeline.OncePerStrike) &&
-                (entry.Number("EffectType") != 2 || entry.Number("EffectTarget") != 2))
-                throw new InvalidDataException($"命中效果 {group.Number("id")} 的施放或逐击收益只能用于攻击者属性。");
+        {
+            // 一次命中只产生一条扣血事件，不能把不同属性或暴击结果合并成一条。
+            foreach (var entry in group.Items("effects"))
+            {
+                if (entry.Number("EffectType") == 1 && entry.Number("EffectTarget") == 1)
+                {
+                    int element = entry.Number("DamageElement");
+                    double buildup = entry.Real("AnomalyBuildup");
+                    if (buildup < 0 || (buildup > 0 && element is not (3 or 4)) ||
+                        element is < 0 or > 5 || entry.Real("Value") < 0 || entry.Real("DamageBonus") < -1 ||
+                        !DamageElements.TryAdd(group.Number("id"), element))
+                        throw new InvalidDataException($"命中效果 {group.Number("id")} 的直伤数量或倍率、属性无效。");
+                }
+                if (entry.Number("TriggerPolicy") is (PartyHitTimeline.OncePerAction or PartyHitTimeline.OncePerStrike) &&
+                    (entry.Number("EffectType") != 2 || entry.Number("EffectTarget") != 2))
+                    throw new InvalidDataException($"命中效果 {group.Number("id")} 的施放或逐击收益只能用于攻击者属性。");
+            }
+        }
         foreach (var symbol in Data.GetProperty("symbols").EnumerateArray())
             _symbols.Add(symbol.GetProperty("guid").GetString()!, symbol);
         foreach (var enemy in Enemy.Items("actions")) _assets.Add(enemy.Text("guid"), new ActionAsset(enemy));
         foreach (var role in Data.GetProperty("roles").EnumerateArray())
         {
             int id = role.GetProperty("characterDefinitionId").GetInt32();
+            foreach (var kind in new[] { "ParryLight", "ParryHeavy" })
+            {
+                var parry = role.Field("assistConfig").Field(kind);
+                HitStopSpec.From(parry.Real("HitStopDuration"), parry.Real("HitStopScale"));
+            }
             var root = role.GetProperty("rootActionGuid").GetString()!;
             var actions = new HashSet<string>(StringComparer.Ordinal);
             foreach (var data in role.GetProperty("actions").EnumerateArray())
             {
                 var action = new ActionAsset(data);
+                foreach (var clip in data.Items("clips").Where(c => c.Text("type") == "BuffClip"))
+                {
+                    int configId = clip.Field("data").Number("buffId");
+                    if (!BuffConfigs.ContainsKey(configId))
+                        throw new InvalidDataException($"角色 {id} 动作 {action.Guid} 引用未发布的完整 Buff {configId}。");
+                }
                 if (!actions.Add(action.Guid)) throw new InvalidDataException($"角色 {id} 动作重复 {action.Guid}");
                 _assets.TryAdd(action.Guid, action);
             }
             if (!actions.Contains(root)) throw new InvalidDataException($"角色 {id} 的根动作未发布。");
+            string chain = role.Text("chainAttackActionGuid");
+            if (chain.Length != 0)
+            {
+                if (!actions.Contains(chain) || chain == root || chain == role.Text("quickAidActionGuid") ||
+                    Action(chain).Loop || !Skills.TryGetValue(Action(chain).Data.Number("id"), out var skill) ||
+                    skill.Items("cost").Any(c => c.Number("attr_id") == 150 && c.Real("amount") != 0))
+                    throw new InvalidDataException($"角色 {id} 的连携动作须是本角色已配技能的独立非循环动作，不能消耗喧响。");
+                HasChainActions = true;
+            }
             _roles.Add(id, new(root, role, actions));
+        }
+        if (SchemaVersion == 4)
+        {
+            foreach (var action in _assets.Values)
+                foreach (var hit in action.Hits.Samples)
+                    if (!hit.DetectionOnly && (hit.EffectId != 0 || hit.IsHeavyHit) && !HitEffects.ContainsKey(hit.EffectId))
+                        throw new InvalidDataException($"动作 {action.Guid} 片段 {hit.Clip} 引用了未登记的命中效果 {hit.EffectId}。");
         }
     }
 

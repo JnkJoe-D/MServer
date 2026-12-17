@@ -12,7 +12,6 @@ internal sealed record WorldSettings(ushort Port, WorldMapCatalog? Actions = nul
     public const uint ActionMapRevision = 3;
     public const uint CharacterMapRevision = 4;
     public const uint PartyMapRevision = 6;
-    public const uint PartySchemaVersion = 3;
     public const int PlayerLimit = 8;
     public const int TickRate = WorldActionMotor.TickRate;
     public const int StepUs = WorldActionMotor.StepUs;
@@ -25,7 +24,7 @@ internal sealed record WorldSettings(ushort Port, WorldMapCatalog? Actions = nul
 
     public uint MapRevision => PartyActions != null ? PartyMapRevision : Actions?.Revision ?? LegacyMapRevision;
 
-    private uint Schema => PartyActions != null ? PartySchemaVersion : (uint)(Actions?.Version ?? 0);
+    private uint Schema => PartyActions?.SchemaVersion ?? (uint)(Actions?.Version ?? 0);
     private string Hash => PartyActions?.Sha256 ?? Actions?.Sha256 ?? string.Empty;
 
     public WorldCompatibility CreateCompatibility() => new()

@@ -27,6 +27,8 @@ enum MessageId {
   WORLD_PARTY_ACTION_STATE = 4366;
   WORLD_PARTY_POSE_SAMPLE = 4367;
   WORLD_PARTY_INPUT = 4368;
+  WORLD_CHAIN_CHOICE = 4369;
+  WORLD_CHAIN_STATE = 4370;
 }
 
 enum OnlineCode {
@@ -123,6 +125,7 @@ message WorldJoinReply {
   repeated WorldActorInfo actors = 4;
   WorldCombatTarget combat_target = 5;
   repeated int32 party_roles = 6;
+  WorldChainState chain = 7;
 }
 message WorldActorInfo {
   int64 player_id = 1;
@@ -193,6 +196,12 @@ message WorldCombatTarget {
   float max_hp = 8;
   uint64 revision = 9;
 }
+enum AnomalyDamageKind {
+  ANOMALY_DAMAGE_KIND_NONE = 0;
+  ANOMALY_DAMAGE_KIND_SHATTER = 1;
+  ANOMALY_DAMAGE_KIND_SHOCK = 2;
+  ANOMALY_DAMAGE_KIND_DISORDER = 3;
+}
 message WorldCombatHit {
   int64 attacker_entity_id = 1;
   uint64 action_instance = 2;
@@ -205,6 +214,14 @@ message WorldCombatHit {
   uint64 target_revision = 9;
   uint64 tick = 10;
   uint32 offset_us = 11;
+  // 施放成员按队伍定义编号，合轴时可能与当前前台不同。0 表示旧事件未知。
+  int32 source_role_id = 12;
+  // 与 Luban ElementType 对齐，0 未知，1 物理，2 火，3 冰，4 电，5 以太。
+  int32 damage_element = 13;
+  bool critical = 14;
+  // 只有打满槽的直伤设置此标记。后续扣血单独编号，使用原异常来源。
+  bool applied_anomaly = 15;
+  AnomalyDamageKind anomaly_kind = 16;
 }
 // 旧模式的可靠呈现事件。发起者身份由服务端从已入场的连接推导。
 message WorldActionInput { int32 action_id = 1; }
@@ -247,6 +264,58 @@ message WorldPose {
   optional int32 party_phase_us = 9;
   uint32 placement_generation = 10;
   int32 party_skipped_us = 11;
+  WorldEnemyClock enemy_clock = 12;
+  // 该队员历次选人减速累计扣除的世界微秒，观察端按相邻快照插值。
+  int64 party_delay_us = 13;
+}
+
+// 怪物动作和失衡使用同一时间域。世界 tick 只负责定位取样点。
+message WorldEnemyClock {
+  uint64 observed_tick = 1;
+  int64 clock_us = 2;
+  int64 action_start_us = 3;
+  int64 stun_end_us = 4;
+  int64 stun_duration_us = 5;
+  float daze_ratio = 6;
+  int32 scale_permille = 7;
+  uint64 slow_until_tick = 8;
+  float ice_buildup = 9;
+  float electric_buildup = 10;
+  int32 active_anomaly = 11;
+  float anomaly_remaining_ratio = 12;
+  bool frozen = 13;
+  // 最近一次实际扣血的直伤属性。持续伤害和紊乱不能抢走当前积蓄读数。
+  int32 last_damage_element = 14;
+}
+
+message WorldChainChoice {
+  uint64 window_id = 1;
+  int64 enemy_entity = 2;
+  oneof decision {
+    int32 role = 3;
+    bool decline = 4;
+  }
+}
+
+enum ChainStatus {
+  CHAIN_STATUS_NONE = 0;
+  CHAIN_STATUS_OPENED = 1;
+  CHAIN_STATUS_SELECTED = 2;
+  CHAIN_STATUS_DECLINED = 3;
+  CHAIN_STATUS_EXPIRED = 4;
+  CHAIN_STATUS_REJECTED = 5;
+}
+
+// 可靠单播。角色为本队角色定义 ID，拒绝不重置截止时间。
+message WorldChainState {
+  uint64 window_id = 1;
+  int64 enemy_entity = 2;
+  int64 owner_entity = 3;
+  uint64 start_tick = 4;
+  uint64 deadline_tick = 5;
+  repeated int32 candidates = 6;
+  ChainStatus status = 7;
+  int32 selected_role = 8;
 }
 
 message WorldPartyThreatKey {
@@ -261,6 +330,7 @@ enum PartySwitchOutcome {
   PARTY_SWITCH_OUTCOME_PARRY = 2;
   PARTY_SWITCH_OUTCOME_EVASION = 3;
   PARTY_SWITCH_OUTCOME_QUICK_AID = 4;
+  PARTY_SWITCH_OUTCOME_CHAIN_ATTACK = 5;
 }
 
 message WorldPartyActionIntent {
@@ -309,6 +379,16 @@ message WorldPartyActionState {
   // 普通闪避按角色计次，使用世界时间。过期后次数视为零。
   int32 evade_count = 23;
   optional int64 evade_reset_world_ms = 24;
+  int64 action_start_delay_us = 25;
+  // 仅发给本机队员的可靠顿帧通知，不参与动作确认或切人裁决。
+  WorldPartyHitStop hit_stop = 26;
+  // 仅成功当帧广播，instance 为规避者的闪避动作实例。不得作为动作快照回放。
+  bool perfect_evade = 27;
+  string rejection_detail = 28;
+}
+message WorldPartyHitStop {
+  int32 duration_us = 1;
+  float scale = 2;
 }
 // 可靠放置用于入场和确有空间跳变的切人。同一角色按代次去重。
 message WorldPartyPlacement {
@@ -353,6 +433,8 @@ message WorldPartyInput {
   optional int32 sampled_phase_us = 9;
   WorldPartyPoseSample sampled_pose = 10;
   int64 sampled_time_us = 11;
+  // 普攻按下时距已确认极限闪避的世界时间。-1 表示尚未收到成功通知。
+  optional int32 counter_age_ms = 12;
 }
 
 message WorldSnapshot {
